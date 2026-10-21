@@ -60,6 +60,7 @@ target_link_libraries(main
 # Add the standard include files to the build
 target_include_directories(main PRIVATE
         ${CMAKE_CURRENT_LIST_DIR}
+        ${CMAKE_CURRENT_LIST_DIR}/src
         ${CMAKE_CURRENT_LIST_DIR}/conf
 )
 
@@ -68,7 +69,38 @@ target_link_libraries(main
         hardware_pio
         FreeRTOS-Kernel
         FreeRTOS-Kernel-Heap4
+        sensors
         )
 
 pico_add_extra_outputs(main)
 
+
+# ---- Sensor drivers (shared by app and tests) ----
+file(GLOB SENSOR_SOURCES CONFIGURE_DEPENDS ${CMAKE_CURRENT_LIST_DIR}/src/sensors/*.c)
+add_library(sensors INTERFACE)
+if(SENSOR_SOURCES)
+    target_sources(sensors INTERFACE ${SENSOR_SOURCES})
+endif()
+target_include_directories(sensors INTERFACE ${CMAKE_CURRENT_LIST_DIR}/src/sensors)
+target_link_libraries(sensors INTERFACE pico_stdlib hardware_i2c)
+
+# ---- One test firmware per tests/test_*.c ----
+file(GLOB TEST_SOURCES CONFIGURE_DEPENDS ${CMAKE_CURRENT_LIST_DIR}/tests/test_*.c)
+foreach(src ${TEST_SOURCES})
+    get_filename_component(name ${src} NAME_WE)   # tests/test_bme280.c -> test_bme280
+    add_executable(${name} EXCLUDE_FROM_ALL ${src})
+    target_include_directories(${name} PRIVATE
+        ${CMAKE_CURRENT_LIST_DIR}/src
+        ${CMAKE_CURRENT_LIST_DIR}/conf
+    )
+    target_link_libraries(${name}
+        pico_stdlib
+        hardware_pio
+        FreeRTOS-Kernel
+        FreeRTOS-Kernel-Heap4
+        sensors
+    )
+    pico_enable_stdio_uart(${name} 1)
+    pico_enable_stdio_usb(${name} 0)
+    pico_add_extra_outputs(${name})
+endforeach()
