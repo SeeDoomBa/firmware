@@ -24,8 +24,8 @@ void led_task(void *params) {
   while (true) {
 
     cyw43_arch_gpio_put(CYW43_WL_GPIO_LED_PIN, 1);
-    vTaskDelay(500);
+    vTaskDelay(pdMS_TO_TICKS(500));
     cyw43_arch_gpio_put(CYW43_WL_GPIO_LED_PIN, 0);
-    vTaskDelay(500);
+    vTaskDelay(pdMS_TO_TICKS(500));
   }
 }

@@ -1,13 +1,12 @@
+#include "ultrasonic.h"
 #include "FreeRTOS.h"
-#include "pico/cyw43_arch.h"
 #include "pico/stdlib.h"
 #include "task.h"
-#include <cyw43.h>
 #include <pico/stdio.h>
 #include <stdio.h>
 
-#define TRIG_PIN 8
-#define ECHO_PIN 9
+#define TRIG_PIN 14
+#define ECHO_PIN 15
 
 static TaskHandle_t sonar_handle;
 static volatile uint64_t echo_start;
@@ -25,7 +24,7 @@ static void echo_isr(uint gpio, uint32_t events) {
   }
 }
 
-void sonar_task(void *params) {
+void ultrasonic_task(void *params) {
   sonar_handle = xTaskGetCurrentTaskHandle();
 
   gpio_init(TRIG_PIN);
