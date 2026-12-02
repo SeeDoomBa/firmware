@@ -1,0 +1,43 @@
+; HC-SR04 echo timer, one state machine per sensor.
+;
+; The CPU fires the shared trigger (GP14). Each SM measures how long its
+; ECHO pin stays high and pushes the width in microseconds to its RX FIFO.
+;
+; SM clock = 2 MHz -> the 2-instruction count loop takes exactly 1 us.
+; IN base = ECHO (for 'wait pin'),  JMP pin = ECHO.  7 instructions.
+
+.program ultrasonic_echo
+
+.wrap_target
+    wait 0 pin 0        ; start from a low echo (also covers starting mid-pulse)
+    mov x, ~null        ; x = 0xFFFFFFFF
+    wait 1 pin 0        ; echo rising edge
+count:
+    jmp x-- test        ; 1 cycle
+test:
+    jmp pin count       ; 1 cycle, loop while echo high  (2 cycles = 1 us)
+    mov isr, ~x         ; isr = loops = pulse width in us
+    push noblock        ; never stall, the task clears stale data each cycle
+.wrap
+
+% c-sdk {
+#include "hardware/clocks.h"
+#include "hardware/gpio.h"
+
+static inline void ultrasonic_echo_program_init(PIO pio, uint sm, uint offset,
+                                                uint echo_pin) {
+    pio_gpio_init(pio, echo_pin);
+    // The external divider holds ECHO low. Turn off the internal pull-down:
+    // on RP2350 (erratum E9) it can hold a pad high.
+    gpio_disable_pulls(echo_pin);
+    pio_sm_set_consecutive_pindirs(pio, sm, echo_pin, 1, false);
+
+    pio_sm_config c = ultrasonic_echo_program_get_default_config(offset);
+    sm_config_set_in_pins(&c, echo_pin);
+    sm_config_set_jmp_pin(&c, echo_pin);
+    sm_config_set_clkdiv(&c, (float)clock_get_hz(clk_sys) / 2000000.0f);
+
+    pio_sm_init(pio, sm, offset, &c);
+    pio_sm_set_enabled(pio, sm, true);
+}
+%}

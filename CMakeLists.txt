@@ -83,7 +83,14 @@ if(SENSOR_SOURCES)
     target_sources(sensors INTERFACE ${SENSOR_SOURCES})
 endif()
 target_include_directories(sensors INTERFACE ${CMAKE_CURRENT_LIST_DIR}/src/sensors)
-target_link_libraries(sensors INTERFACE pico_stdlib hardware_i2c)
+target_link_libraries(sensors INTERFACE pico_stdlib hardware_i2c hardware_pio hardware_clocks FreeRTOS-Kernel pico_cyw43_arch_none )
+target_compile_definitions(sensors INTERFACE PICO_MAX_SHARED_IRQ_HANDLERS=12)
+
+# PIO programs: src/sensors/foo.pio -> generated foo.pio.h, usable by every sensor driver
+file(GLOB SENSOR_PIO CONFIGURE_DEPENDS ${CMAKE_CURRENT_LIST_DIR}/src/sensors/*.pio)
+foreach(pio ${SENSOR_PIO})
+    pico_generate_pio_header(sensors ${pio})
+endforeach()
 
 # ---- One test firmware per tests/test_*.c ----
 file(GLOB TEST_SOURCES CONFIGURE_DEPENDS ${CMAKE_CURRENT_LIST_DIR}/tests/test_*.c)
@@ -95,12 +102,8 @@ foreach(src ${TEST_SOURCES})
         ${CMAKE_CURRENT_LIST_DIR}/conf
     )
     target_link_libraries(${name}
-        pico_cyw43_arch_none
-        pico_stdlib
-        hardware_pio
-        FreeRTOS-Kernel
-        FreeRTOS-Kernel-Heap4
         sensors
+        FreeRTOS-Kernel-Heap4
     )
     pico_enable_stdio_uart(${name} 0)
     pico_enable_stdio_usb(${name} 1)
