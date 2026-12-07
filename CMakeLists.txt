@@ -111,6 +111,7 @@ foreach(src ${TEST_SOURCES})
         ${CMAKE_CURRENT_LIST_DIR}/conf
     )
     target_link_libraries(${name}
+        actuators
         sensors
         FreeRTOS-Kernel-Heap4
     )
