@@ -92,6 +92,15 @@ foreach(pio ${SENSOR_PIO})
     pico_generate_pio_header(sensors ${pio})
 endforeach()
 
+# ---- Actuator drivers (shared by app and tests) ----
+file(GLOB ACTUATOR_SOURCES CONFIGURE_DEPENDS ${CMAKE_CURRENT_LIST_DIR}/src/actuators/*.c)
+add_library(actuators INTERFACE)
+if(ACTUATOR_SOURCES)
+    target_sources(actuators INTERFACE ${ACTUATOR_SOURCES})
+endif()
+target_include_directories(actuators INTERFACE ${CMAKE_CURRENT_LIST_DIR}/src/actuators)
+target_link_libraries(actuators INTERFACE pico_stdlib hardware_pwm hardware_adc hardware_clocks FreeRTOS-Kernel)
+
 # ---- One test firmware per tests/test_*.c ----
 file(GLOB TEST_SOURCES CONFIGURE_DEPENDS ${CMAKE_CURRENT_LIST_DIR}/tests/test_*.c)
 foreach(src ${TEST_SOURCES})
