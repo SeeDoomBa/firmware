@@ -36,28 +36,28 @@
 #include "motor_ctrl.h"
 
 typedef enum {
-    MOTOR_PORT = 0,   /* left,  "drive P" */
-    MOTOR_STBD = 1,   /* right, "drive S" */
-    MOTOR_COUNT
+  MOTOR_PORT = 0, /* left,  "drive P" */
+  MOTOR_STBD = 1, /* right, "drive S" */
+  MOTOR_COUNT
 } motor_id_t;
 
 typedef enum {
-    MOTOR_MODE_DUTY = 0,   /* open loop, target is duty -1..1 */
-    MOTOR_MODE_VELOCITY,   /* closed loop, target is m/s */
+  MOTOR_MODE_DUTY = 0, /* open loop, target is duty -1..1 */
+  MOTOR_MODE_VELOCITY, /* closed loop, target is m/s */
 } motor_mode_t;
 
 /* ---- Port U201 / M201 ---- */
 #ifndef MOTOR_PORT_RPWM_PIN
-#define MOTOR_PORT_RPWM_PIN   6    /* PWM slice 3 */
+#define MOTOR_PORT_RPWM_PIN 6 /* PWM slice 3 */
 #endif
 #ifndef MOTOR_PORT_LPWM_PIN
-#define MOTOR_PORT_LPWM_PIN   7
+#define MOTOR_PORT_LPWM_PIN 7
 #endif
 #ifndef MOTOR_PORT_ADS_CH
-#define MOTOR_PORT_ADS_CH     1    /* ADS_A1 */
+#define MOTOR_PORT_ADS_CH 1 /* ADS_A1 */
 #endif
 #ifndef MOTOR_PORT_INVERT
-#define MOTOR_PORT_INVERT     0
+#define MOTOR_PORT_INVERT 0
 #endif
 #ifndef MOTOR_PORT_ENC_INVERT
 #define MOTOR_PORT_ENC_INVERT 0
@@ -65,44 +65,53 @@ typedef enum {
 
 /* ---- Starboard U203 / M202 ---- */
 #ifndef MOTOR_STBD_RPWM_PIN
-#define MOTOR_STBD_RPWM_PIN   8    /* PWM slice 4, via J206 */
+#define MOTOR_STBD_RPWM_PIN 8 /* PWM slice 4, via J206 */
 #endif
 #ifndef MOTOR_STBD_LPWM_PIN
-#define MOTOR_STBD_LPWM_PIN   9
+#define MOTOR_STBD_LPWM_PIN 9
 #endif
 #ifndef MOTOR_STBD_ADS_CH
-#define MOTOR_STBD_ADS_CH     2    /* ADS_A2 */
+#define MOTOR_STBD_ADS_CH 2 /* ADS_A2 */
 #endif
 #ifndef MOTOR_STBD_INVERT
-#define MOTOR_STBD_INVERT     0
+#define MOTOR_STBD_INVERT 0
 #endif
 #ifndef MOTOR_STBD_ENC_INVERT
 #define MOTOR_STBD_ENC_INVERT 0
 #endif
 
 /* ---- Drivetrain ---- */
-#define MOTOR_ENC_COUNTS_PER_REV  8400.0f  /* 16 CPR x 131.25 x 4 edges */
-#define MOTOR_SPROCKET_DIAM_M     0.037f
-#define MOTOR_COUNTS_PER_M \
-    (MOTOR_ENC_COUNTS_PER_REV / (3.14159265f * MOTOR_SPROCKET_DIAM_M))  /* ~72264 */
+#define MOTOR_ENC_COUNTS_PER_REV 8400.0f /* 16 CPR x 131.25 x 4 edges */
+#define MOTOR_SPROCKET_DIAM_M 0.037f
+#define MOTOR_COUNTS_PER_M                                                     \
+  (MOTOR_ENC_COUNTS_PER_REV /                                                  \
+   (3.14159265f * MOTOR_SPROCKET_DIAM_M)) /* ~72264 */
 
 /* ---- Timing ---- */
-#define MOTOR_PWM_FREQ_HZ      24000u   /* TOP 6249 at 150 MHz; BTS7960 max ~25 kHz */
-#define MOTOR_CTRL_PERIOD_MS   20u
+#define MOTOR_PWM_FREQ_HZ 24000u /* TOP 6249 at 150 MHz; BTS7960 max ~25 kHz   \
+                                  */
+#define MOTOR_CTRL_PERIOD_MS 20u
 
 /* ---- Current sense (ADS1115) ---- */
 #ifndef MOTOR_CURRENT_SENSE
-#define MOTOR_CURRENT_SENSE    1        /* 0 = no ADS fitted: no current limit! */
+#define MOTOR_CURRENT_SENSE 1 /* 0 = no ADS fitted: no current limit! */
 #endif
-#define MOTOR_SENSE_MIN_DUTY   0.10f    /* winding estimate stops dividing by duty below this */
-#define MOTOR_IS_FAULT_A       15.0f    /* above this (or ADS saturated) = BTS7960 IS fault level */
-#define MOTOR_SENSE_FAIL_TICKS 10u      /* consecutive failed ADS reads -> SENSE fault (200 ms) */
+#define MOTOR_SENSE_MIN_DUTY                                                   \
+  0.10f /* winding estimate stops dividing by duty below this */
+#define MOTOR_IS_FAULT_A                                                       \
+  15.0f /* above this (or ADS saturated) = BTS7960 IS fault level */
+#define MOTOR_SENSE_FAIL_TICKS                                                 \
+  10u /* consecutive failed ADS reads -> SENSE fault (200 ms) */
+
+/* Current limit can be changed at runtime (motor_set_current_limit), but
+ * never above this: the supply fuses F201/F202 are 6.3 A T. */
+#define MOTOR_CURRENT_LIMIT_MAX_A 5.0f
 
 /* ---- Motion check (stall / encoder fault, works without current sense) ----
  * |duty| >= MIN_DUTY but velocity below MIN_MPS or the wrong sign for
  * TIMEOUT -> MOTION fault. */
-#define MOTOR_MOTION_MIN_DUTY  0.35f
-#define MOTOR_MOTION_MIN_MPS   0.01f
+#define MOTOR_MOTION_MIN_DUTY 0.35f
+#define MOTOR_MOTION_MIN_MPS 0.01f
 #define MOTOR_MOTION_TIMEOUT_S 1.0f
 
 /* 1 = a fault on either motor ramps the other one down to 0 as well (a
@@ -113,27 +122,29 @@ typedef enum {
 #endif
 
 typedef struct {
-    motor_mode_t  mode;
-    motor_state_t state;
-    motor_fault_t fault;
-    bool          limiting;        /* current limiter is holding duty below request */
-    float         target;          /* duty (DUTY mode) or m/s (VELOCITY mode) */
-    float         vel_setpoint;    /* ramped velocity setpoint, m/s (VELOCITY mode) */
-    float         duty;            /* signed duty now applied */
-    int32_t       enc_count;       /* since boot, + = forward */
-    float         distance_m;      /* enc_count / MOTOR_COUNTS_PER_M */
-    float         vel_mps;         /* measured over the last tick */
-    float         v_is;            /* IS voltage, offset removed */
-    float         i_supply_a;      /* average supply current */
-    float         i_motor_a;       /* winding current estimate = i_supply / |duty| */
+  motor_mode_t mode;
+  motor_state_t state;
+  motor_fault_t fault;
+  bool limiting;      /* current limiter is holding duty below request */
+  float target;       /* duty (DUTY mode) or m/s (VELOCITY mode) */
+  float vel_setpoint; /* ramped velocity setpoint, m/s (VELOCITY mode) */
+  float duty;         /* signed duty now applied */
+  int32_t enc_count;  /* since boot, + = forward */
+  float distance_m;   /* enc_count / MOTOR_COUNTS_PER_M */
+  float vel_mps;      /* measured over the last tick */
+  float v_is;         /* IS voltage, offset removed */
+  float i_supply_a;   /* average supply current */
+  float i_motor_a;    /* winding current estimate = i_supply / |duty| */
 } motor_channel_status_t;
 
 typedef struct {
-    uint64_t               timestamp_us;    /* time_us_64() at end of the step */
-    uint32_t               seq;
-    bool                   current_sense;   /* false = i_* fields not measured */
-    uint32_t               ads_errors;      /* failed ADS reads since boot */
-    motor_channel_status_t m[MOTOR_COUNT];  /* index with MOTOR_PORT / MOTOR_STBD */
+  uint64_t timestamp_us; /* time_us_64() at end of the step */
+  uint32_t seq;
+  bool current_sense;    /* false = i_* fields not measured */
+  uint32_t ads_errors;   /* failed ADS reads since boot */
+  float current_limit_a; /* limit in force (winding current) */
+  motor_channel_status_t
+      m[MOTOR_COUNT]; /* index with MOTOR_PORT / MOTOR_STBD */
 } motor_status_t;
 
 /* Sets up PWM (both outputs low = brake), encoders, I2C0 and creates the
@@ -144,12 +155,17 @@ bool motor_start(UBaseType_t priority);
 void motor_set_velocities(float port_mps, float stbd_mps);
 void motor_set_velocity(motor_id_t id, float mps);
 
-/* Duty mode (open loop), -1..1, both sides in one update. Slewed at 1.0 / 1.2 per s. */
+/* Duty mode (open loop), -1..1, both sides in one update. Slewed at 1.0 / 1.2
+ * per s. */
 void motor_set_speeds(float port, float stbd);
 void motor_set_speed(motor_id_t id, float duty);
 
 /* Target 0 on both sides in their current mode (ramped stop, then brake). */
 void motor_stop_all(void);
+
+/* Winding-current limit for both motors, clamped to 0.5 ..
+ * MOTOR_CURRENT_LIMIT_MAX_A. Default MOTOR_CURRENT_LIMIT_A (2.35 A). */
+void motor_set_current_limit(float amps);
 
 /* Clear latched faults on both motors. Targets reset to 0. */
 void motor_clear_faults(void);
