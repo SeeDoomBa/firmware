@@ -39,6 +39,9 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "pico/cyw43_arch.h"
+#include <cyw43.h>
+
 #include "pico/stdlib.h"
 
 #include "FreeRTOS.h"
@@ -368,6 +371,20 @@ static void load_test_task(void *arg) {
   }
 }
 
+void led_task(void *params) {
+  if (cyw43_arch_init()) {
+    printf("Wi-Fi chip init failed\n");
+    vTaskDelete(NULL);
+  }
+  while (true) {
+
+    cyw43_arch_gpio_put(CYW43_WL_GPIO_LED_PIN, 1);
+    vTaskDelay(pdMS_TO_TICKS(500));
+    cyw43_arch_gpio_put(CYW43_WL_GPIO_LED_PIN, 0);
+    vTaskDelay(pdMS_TO_TICKS(500));
+  }
+}
+
 int main(void) {
   stdio_init_all();
   if (!motor_start(tskIDLE_PRIORITY + 3)) {
@@ -375,6 +392,7 @@ int main(void) {
   }
   xTaskCreate(load_test_task, "load_test", 2048, NULL, tskIDLE_PRIORITY + 1,
               NULL);
+  xTaskCreate(led_task, "led_task", 1024, NULL, tskIDLE_PRIORITY + 2, NULL);
   vTaskStartScheduler();
   for (;;) {
   }
