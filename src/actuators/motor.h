@@ -143,6 +143,7 @@ typedef struct {
   bool current_sense;    /* false = i_* fields not measured */
   uint32_t ads_errors;   /* failed ADS reads since boot */
   float current_limit_a; /* limit in force (winding current) */
+  bool motion_check;     /* MOTION fault enabled (needs encoders) */
   motor_channel_status_t
       m[MOTOR_COUNT]; /* index with MOTOR_PORT / MOTOR_STBD */
 } motor_status_t;
@@ -166,6 +167,12 @@ void motor_stop_all(void);
 /* Winding-current limit for both motors, clamped to 0.5 ..
  * MOTOR_CURRENT_LIMIT_MAX_A. Default MOTOR_CURRENT_LIMIT_A (2.35 A). */
 void motor_set_current_limit(float amps);
+
+/* Enable/disable the MOTION fault (default on). Turn it off only for bench
+ * tests without encoders in DUTY mode: velocity mode cannot work without
+ * encoders, and with the check off a stall is caught only by the current
+ * limit. */
+void motor_set_motion_check(bool enable);
 
 /* Clear latched faults on both motors. Targets reset to 0. */
 void motor_clear_faults(void);

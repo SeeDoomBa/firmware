@@ -57,6 +57,7 @@ static QueueHandle_t s_status_q;
 static motor_cmd_t s_cmd[MOTOR_COUNT]; /* guarded by task critical section */
 static bool s_cmd_clear_faults;
 static float s_cmd_limit_a = MOTOR_CURRENT_LIMIT_A;
+static bool s_cmd_motion_check = true;
 static uint16_t s_pwm_top;
 
 /* ---------------------------------------------------------------- encoders */
@@ -205,6 +206,7 @@ static void motor_task(void *arg) {
     bool clear = s_cmd_clear_faults;
     s_cmd_clear_faults = false;
     float limit_a = s_cmd_limit_a;
+    bool motion_check = s_cmd_motion_check;
     taskEXIT_CRITICAL();
 
     for (int id = 0; id < MOTOR_COUNT; id++) {
@@ -287,7 +289,8 @@ static void motor_task(void *arg) {
       bool driven = fabsf(r->applied) >= MOTOR_MOTION_MIN_DUTY;
       bool moving =
           vel[id] * r->applied > 0.0f && fabsf(vel[id]) >= MOTOR_MOTION_MIN_MPS;
-      r->no_motion_s = (driven && !moving) ? r->no_motion_s + dt_s : 0.0f;
+      r->no_motion_s =
+          (motion_check && driven && !moving) ? r->no_motion_s + dt_s : 0.0f;
       if (r->no_motion_s >= MOTOR_MOTION_TIMEOUT_S) {
         motor_ctrl_trip(&r->ctrl, MOTOR_FAULT_MOTION);
         r->no_motion_s = 0.0f;
@@ -318,6 +321,7 @@ static void motor_task(void *arg) {
     st.timestamp_us = time_us_64();
     st.seq = seq++;
     st.current_limit_a = limit_a;
+    st.motion_check = motion_check;
 #if MOTOR_CURRENT_SENSE
     st.ads_errors = s_ads_errors;
 #endif
@@ -398,6 +402,12 @@ void motor_set_current_limit(float amps) {
   }
   taskENTER_CRITICAL();
   s_cmd_limit_a = amps;
+  taskEXIT_CRITICAL();
+}
+
+void motor_set_motion_check(bool enable) {
+  taskENTER_CRITICAL();
+  s_cmd_motion_check = enable;
   taskEXIT_CRITICAL();
 }
 
