@@ -70,6 +70,9 @@ target_link_libraries(main
         FreeRTOS-Kernel
         FreeRTOS-Kernel-Heap4
         sensors
+        actuators
+        mission
+        app
         pico_cyw43_arch_none
         )
 
@@ -92,6 +95,33 @@ foreach(pio ${SENSOR_PIO})
     pico_generate_pio_header(sensors ${pio})
 endforeach()
 
+# ---- Actuator drivers (shared by app and tests) ----
+file(GLOB ACTUATOR_SOURCES CONFIGURE_DEPENDS ${CMAKE_CURRENT_LIST_DIR}/src/actuators/*.c)
+add_library(actuators INTERFACE)
+if(ACTUATOR_SOURCES)
+    target_sources(actuators INTERFACE ${ACTUATOR_SOURCES})
+endif()
+target_include_directories(actuators INTERFACE ${CMAKE_CURRENT_LIST_DIR}/src/actuators)
+target_link_libraries(actuators INTERFACE pico_stdlib hardware_pwm hardware_adc hardware_clocks FreeRTOS-Kernel)
+
+# ---- Mission: GRAFCET charts ----
+file(GLOB MISSION_SOURCES CONFIGURE_DEPENDS ${CMAKE_CURRENT_LIST_DIR}/src/mission/*.c)
+add_library(mission INTERFACE)
+if(MISSION_SOURCES)
+    target_sources(mission INTERFACE ${MISSION_SOURCES})
+endif()
+target_include_directories(mission INTERFACE ${CMAKE_CURRENT_LIST_DIR}/src/mission)
+target_link_libraries(mission INTERFACE pico_stdlib sensors actuators FreeRTOS-Kernel)
+
+# ---- Apps: telemetry and logger ----
+file(GLOB APP_SOURCES CONFIGURE_DEPENDS ${CMAKE_CURRENT_LIST_DIR}/src/app/*.c)
+add_library(app INTERFACE)
+if(APP_SOURCES)
+    target_sources(app INTERFACE ${APP_SOURCES})
+endif()
+target_include_directories(app INTERFACE ${CMAKE_CURRENT_LIST_DIR}/src/app)
+target_link_libraries(app INTERFACE pico_stdlib FreeRTOS-Kernel)
+
 # ---- One test firmware per tests/test_*.c ----
 file(GLOB TEST_SOURCES CONFIGURE_DEPENDS ${CMAKE_CURRENT_LIST_DIR}/tests/test_*.c)
 foreach(src ${TEST_SOURCES})
@@ -102,7 +132,10 @@ foreach(src ${TEST_SOURCES})
         ${CMAKE_CURRENT_LIST_DIR}/conf
     )
     target_link_libraries(${name}
+        actuators
         sensors
+        mission
+        app
         FreeRTOS-Kernel-Heap4
     )
     pico_enable_stdio_uart(${name} 0)
