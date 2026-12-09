@@ -58,6 +58,7 @@ static motor_cmd_t s_cmd[MOTOR_COUNT]; /* guarded by task critical section */
 static bool s_cmd_clear_faults;
 static float s_cmd_limit_a = MOTOR_CURRENT_LIMIT_A;
 static bool s_cmd_motion_check = true;
+static float s_cmd_timeout_s = MOTOR_LIMIT_TIMEOUT_DEFAULT_S;
 static uint16_t s_pwm_top;
 
 /* ---------------------------------------------------------------- encoders */
@@ -156,6 +157,9 @@ typedef struct {
   float applied; /* duty that was on during the last measurement */
   float v_is;
   uint32_t sense_fails;
+  float i_hist[MOTOR_CURRENT_FILTER_TICKS]; /* winding current history */
+  uint32_t i_idx;
+  uint32_t over_count;
   float no_motion_s;
 } motor_rt_t;
 
@@ -207,10 +211,12 @@ static void motor_task(void *arg) {
     s_cmd_clear_faults = false;
     float limit_a = s_cmd_limit_a;
     bool motion_check = s_cmd_motion_check;
+    float timeout_s = s_cmd_timeout_s;
     taskEXIT_CRITICAL();
 
     for (int id = 0; id < MOTOR_COUNT; id++) {
       rt[id].ctrl.cfg.current_limit_a = limit_a;
+      rt[id].ctrl.cfg.limit_timeout_s = timeout_s;
     }
 
     if (clear) {
@@ -260,6 +266,17 @@ static void motor_task(void *arg) {
                                : i_supply;
       driver_fault = sat || i_motor > MOTOR_IS_FAULT_A;
 #endif
+      /* Moving average for the limiter / OVERCURRENT. */
+      r->i_hist[r->i_idx] = i_motor;
+      r->i_idx = (r->i_idx + 1u) % MOTOR_CURRENT_FILTER_TICKS;
+      float i_filt = 0.0f;
+      for (uint32_t k = 0; k < MOTOR_CURRENT_FILTER_TICKS; k++) {
+        i_filt += r->i_hist[k];
+      }
+      i_filt /= (float)MOTOR_CURRENT_FILTER_TICKS;
+      if (i_filt > limit_a) {
+        r->over_count++;
+      }
 
       /* ---- duty request ---- */
       if (cmd[id].mode != r->mode) {
@@ -283,7 +300,7 @@ static void motor_task(void *arg) {
 
       /* ---- slew, current limit, faults ---- */
       motor_ctrl_set_target(&r->ctrl, request);
-      float duty = motor_ctrl_step(&r->ctrl, i_motor, driver_fault, dt_s);
+      float duty = motor_ctrl_step(&r->ctrl, i_filt, driver_fault, dt_s);
 
       /* ---- motion check (stall or encoder wrong / missing) ---- */
       bool driven = fabsf(r->applied) >= MOTOR_MOTION_MIN_DUTY;
@@ -315,6 +332,8 @@ static void motor_task(void *arg) {
           .v_is = r->v_is,
           .i_supply_a = i_supply,
           .i_motor_a = i_motor,
+          .i_motor_filt_a = i_filt,
+          .over_count = r->over_count,
       };
     }
 
@@ -322,6 +341,7 @@ static void motor_task(void *arg) {
     st.seq = seq++;
     st.current_limit_a = limit_a;
     st.motion_check = motion_check;
+    st.limit_timeout_s = timeout_s;
 #if MOTOR_CURRENT_SENSE
     st.ads_errors = s_ads_errors;
 #endif
@@ -402,6 +422,20 @@ void motor_set_current_limit(float amps) {
   }
   taskENTER_CRITICAL();
   s_cmd_limit_a = amps;
+  taskEXIT_CRITICAL();
+}
+
+void motor_set_limit_timeout(float seconds) {
+  if (isnan(seconds)) {
+    return;
+  }
+  if (seconds < 0.5f) {
+    seconds = 0.5f;
+  } else if (seconds > MOTOR_LIMIT_TIMEOUT_MAX_S) {
+    seconds = MOTOR_LIMIT_TIMEOUT_MAX_S;
+  }
+  taskENTER_CRITICAL();
+  s_cmd_timeout_s = seconds;
   taskEXIT_CRITICAL();
 }
 

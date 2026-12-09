@@ -107,6 +107,19 @@ typedef enum {
  * never above this: the supply fuses F201/F202 are 6.3 A T. */
 #define MOTOR_CURRENT_LIMIT_MAX_A 5.0f
 
+/* The limiter and the OVERCURRENT fault act on a moving average of the
+ * winding current over this many ticks (5 x 20 ms = 100 ms), so commutator
+ * ripple and short load spikes do not trip them. The DRIVER fault (> 15 A
+ * or ADS saturated) still acts on every single reading. */
+#ifndef MOTOR_CURRENT_FILTER_TICKS
+#define MOTOR_CURRENT_FILTER_TICKS 5u
+#endif
+
+/* LIMIT_TIMEOUT: limiting this long without reaching the target = stall.
+ * Default 2 s, motor_set_limit_timeout() 0.5 .. 10 s. */
+#define MOTOR_LIMIT_TIMEOUT_DEFAULT_S 2.0f
+#define MOTOR_LIMIT_TIMEOUT_MAX_S 10.0f
+
 /* ---- Motion check (stall / encoder fault, works without current sense) ----
  * |duty| >= MIN_DUTY but velocity below MIN_MPS or the wrong sign for
  * TIMEOUT -> MOTION fault. */
@@ -134,7 +147,10 @@ typedef struct {
   float vel_mps;      /* measured over the last tick */
   float v_is;         /* IS voltage, offset removed */
   float i_supply_a;   /* average supply current */
-  float i_motor_a;    /* winding current estimate = i_supply / |duty| */
+  float i_motor_a; /* winding current estimate = i_supply / |duty|, this tick */
+  float i_motor_filt_a; /* moving average used by the limiter */
+  uint32_t
+      over_count; /* ticks with filtered current over the limit, since boot */
 } motor_channel_status_t;
 
 typedef struct {
@@ -142,7 +158,8 @@ typedef struct {
   uint32_t seq;
   bool current_sense;    /* false = i_* fields not measured */
   uint32_t ads_errors;   /* failed ADS reads since boot */
-  float current_limit_a; /* limit in force (winding current) */
+  float current_limit_a; /* limit in force (winding current, filtered) */
+  float limit_timeout_s; /* LIMIT_TIMEOUT time in force */
   bool motion_check;     /* MOTION fault enabled (needs encoders) */
   motor_channel_status_t
       m[MOTOR_COUNT]; /* index with MOTOR_PORT / MOTOR_STBD */
@@ -167,6 +184,10 @@ void motor_stop_all(void);
 /* Winding-current limit for both motors, clamped to 0.5 ..
  * MOTOR_CURRENT_LIMIT_MAX_A. Default MOTOR_CURRENT_LIMIT_A (2.35 A). */
 void motor_set_current_limit(float amps);
+
+/* LIMIT_TIMEOUT time for both motors, clamped to 0.5 ..
+ * MOTOR_LIMIT_TIMEOUT_MAX_S. */
+void motor_set_limit_timeout(float seconds);
 
 /* Enable/disable the MOTION fault (default on). Turn it off only for bench
  * tests without encoders in DUTY mode: velocity mode cannot work without

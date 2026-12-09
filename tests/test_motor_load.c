@@ -24,11 +24,19 @@
  *   p 0.10 / s 0.10 one track only, in the current mode
  *   x               stop both (ramped)
  *   l 3.0           current limit 3.0 A (0.5 .. 5.0, default 2.35)
+ *   t 5             limit timeout 5 s (0.5 .. 10, default 2): how long the
+ *                   limiter may hold the duty down before LIMIT_TIMEOUT
  *   e 0 / e 1       no encoders / encoders fitted (default 1). e 0 turns
  *                   the MOTION fault off and blocks velocity mode.
  *   z               restart the averages
  *   c               clear faults
  *   h               help
+ *
+ * Each status line shows, per side, I_mot now, the 100 ms average the
+ * limiter uses (avg100), the highest single reading and the highest average
+ * since the previous line (pk / pkavg), and how many 20 ms ticks the average
+ * was over the limit (over). The display only prints every 25th reading;
+ * the peaks cover all of them.
  *
  * Steady = velocity within max(5 mm/s, 5 %) of target (velocity mode), or
  * duty equal to target (duty mode), for 1 s. Max track speed is ~0.16 m/s
@@ -68,6 +76,13 @@ static side_stats_t s_stats[MOTOR_COUNT];
 static float s_target[MOTOR_COUNT];
 static motor_mode_t s_mode = MOTOR_MODE_DUTY;
 static bool s_encoders = true;
+
+/* Peaks since the last printed line (every sample seen, not just printed). */
+typedef struct {
+  float pk_raw, pk_filt;
+  uint32_t over_at_print;
+} side_peak_t;
+static side_peak_t s_peak[MOTOR_COUNT];
 
 /* ------------------------------------------------------------------ stats */
 
@@ -130,7 +145,14 @@ static void print_side(motor_id_t id, const motor_channel_status_t *c,
   if (s_encoders) {
     printf(" v %+6.3f m/s (%+5.1f rpm)", c->vel_mps, mps_to_rpm(c->vel_mps));
   }
-  printf(" | now I_sup %4.2f I_mot %4.2f A", c->i_supply_a, c->i_motor_a);
+  side_peak_t *pk = &s_peak[id];
+  printf(" | now I_sup %4.2f I_mot %4.2f avg100 %4.2f | pk %4.2f pkavg %4.2f "
+         "over %lu",
+         c->i_supply_a, c->i_motor_a, c->i_motor_filt_a, pk->pk_raw,
+         pk->pk_filt, (unsigned long)(c->over_count - pk->over_at_print));
+  pk->pk_raw = 0.0f;
+  pk->pk_filt = 0.0f;
+  pk->over_at_print = c->over_count;
   if (st->n > 0) {
     float n = (float)st->n;
     printf(
@@ -158,7 +180,8 @@ static void print_side(motor_id_t id, const motor_channel_status_t *c,
 static void print_help(void) {
   printf("\ncommands: v <m/s> [stbd] velocity | d <duty> [stbd] duty | p/s "
          "<value> one side | "
-         "x stop\n          l <A> limit | e 0/1 encoders | z reset avg | c "
+         "x stop\n          l <A> limit | t <s> limit timeout | e 0/1 encoders "
+         "| z reset avg | c "
          "clear faults | h help\n"
          "meter in 12 V line of a driver -> compare I_sup;  meter in a motor "
          "lead -> compare I_mot\n"
@@ -245,6 +268,13 @@ static void handle_line(char *line) {
       motor_set_current_limit(a);
       printf("> current limit request %.2f A (clamped to 0.5..%.1f)\n", a,
              MOTOR_CURRENT_LIMIT_MAX_A);
+    }
+    break;
+  case 't':
+    if (sscanf(line + 1, "%f", &a) == 1) {
+      motor_set_limit_timeout(a);
+      printf("> limit timeout request %.1f s (clamped to 0.5..%.0f)\n", a,
+             MOTOR_LIMIT_TIMEOUT_MAX_S);
     }
     break;
   case 'e':
@@ -355,15 +385,17 @@ static void load_test_task(void *arg) {
       last_seq = s.seq;
       for (int id = 0; id < MOTOR_COUNT; id++) {
         stats_add(&s_stats[id], &s.m[id], dt_s);
+        s_peak[id].pk_raw = fmaxf(s_peak[id].pk_raw, s.m[id].i_motor_a);
+        s_peak[id].pk_filt = fmaxf(s_peak[id].pk_filt, s.m[id].i_motor_filt_a);
       }
     }
 
     since_print_ms += MOTOR_CTRL_PERIOD_MS;
     if (since_print_ms >= PRINT_PERIOD_MS) {
       since_print_ms = 0;
-      printf("%8lu ms  limit %.2f A  motion check %s\n",
+      printf("%8lu ms  limit %.2f A  timeout %.1f s  motion check %s\n",
              (unsigned long)(s.timestamp_us / 1000u), s.current_limit_a,
-             s.motion_check ? "on" : "OFF");
+             s.limit_timeout_s, s.motion_check ? "on" : "OFF");
       for (int id = 0; id < MOTOR_COUNT; id++) {
         print_side((motor_id_t)id, &s.m[id], &s_stats[id]);
       }
@@ -371,16 +403,22 @@ static void load_test_task(void *arg) {
   }
 }
 
-void led_task(void *params) {
+/* Heartbeat on the Pico 2 W LED (it sits on the CYW43 Wi-Fi chip, so the
+ * chip must be initialised first). A FreeRTOS task must never return:
+ * returning ends in the kernel's task-exit trap with interrupts off, which
+ * also stops USB serial. Only this task may call cyw43_arch_* (the "none"
+ * arch is not thread safe). */
+static void led_task(void *params) {
+  (void)params;
   if (cyw43_arch_init()) {
     printf("Wi-Fi chip init failed\n");
     vTaskDelete(NULL);
+    return;
   }
-  while (true) {
-
-    cyw43_arch_gpio_put(CYW43_WL_GPIO_LED_PIN, 1);
-    vTaskDelay(pdMS_TO_TICKS(500));
-    cyw43_arch_gpio_put(CYW43_WL_GPIO_LED_PIN, 0);
+  bool on = false;
+  for (;;) {
+    on = !on;
+    cyw43_arch_gpio_put(CYW43_WL_GPIO_LED_PIN, on);
     vTaskDelay(pdMS_TO_TICKS(500));
   }
 }
