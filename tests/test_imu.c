@@ -12,6 +12,7 @@
 
 typedef struct {
   uint32_t n;
+  uint32_t n_dt; // samples with dt_s > 0
   uint32_t seq_gaps;
   float dt_min, dt_max, dt_sum;
   float gyro_sum[3];
@@ -41,6 +42,7 @@ static void fusion_stub(void *arg) {
       if (s.dt_s > s_stats.dt_max)
         s_stats.dt_max = s.dt_s;
       s_stats.dt_sum += s.dt_s;
+      s_stats.n_dt++;
       // ---- fusion would go here, e.g. mahony_update(&s.gyro_rads,
       // &s.accel_mps2, s.dt_s)
     }
@@ -53,6 +55,7 @@ static void fusion_stub(void *arg) {
 static void reset_stats(void) {
   taskENTER_CRITICAL();
   s_stats.n = 0;
+  s_stats.n_dt = 0;
   s_stats.seq_gaps = 0;
   s_stats.dt_min = 1e9f;
   s_stats.dt_max = 0.0f;
@@ -98,7 +101,7 @@ static void print_task(void *arg) {
                        s.accel_mps2[1] * s.accel_mps2[1] +
                        s.accel_mps2[2] * s.accel_mps2[2]);
     float rate = (float)c.n; // per 1 s window
-    float dt_avg = c.n > 1 ? c.dt_sum / (c.n - 1) : 0.0f;
+    float dt_avg = c.n_dt ? c.dt_sum / c.n_dt : 0.0f;
 
     printf("acc % 6.2f % 6.2f % 6.2f |a|=%5.2f m/s2  gyr % 7.3f % 7.3f % 7.3f "
            "rad/s  T=%4.1fC\n",
@@ -111,10 +114,11 @@ static void print_task(void *arg) {
            c.n ? c.gyro_sum[0] / c.n : 0.0f, c.n ? c.gyro_sum[1] / c.n : 0.0f,
            c.n ? c.gyro_sum[2] / c.n : 0.0f);
     printf("  addr 0x%02X  odr %.2f Hz  samples %lu  drops %lu  i2c_err %lu  "
-           "fifo_overruns %lu  reinits %lu\n",
+           "lock_to %lu  fifo_overruns %lu  reinits %lu\n",
            st.i2c_addr, st.odr_hz, (unsigned long)st.samples,
            (unsigned long)st.queue_drops, (unsigned long)st.i2c_errors,
-           (unsigned long)st.fifo_overruns, (unsigned long)st.reinits);
+           (unsigned long)st.lock_timeouts, (unsigned long)st.fifo_overruns,
+           (unsigned long)st.reinits);
   }
 }
 

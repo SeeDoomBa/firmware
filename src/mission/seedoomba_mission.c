@@ -17,11 +17,57 @@
 #include "seedoomba_mission.h"
 #include "FreeRTOS.h"
 #include "event_groups.h"
+#include "fusion.h"
+#include "motor.h"
 #include "task.h"
+#include "ultrasonic.h"
+#include <math.h>
 #include <stdio.h>
 
 #define TICK_MS 20
 #define GATE_T_MS 400
+
+/* ---- navigation settings (pose from the fusion task) ----------------- */
+#define START_YAW_RAD                                                          \
+  1.5707963f                   /* robot is placed facing NORTH at start        \
+                                  (0 = east, CCW +). Change if placed          \
+                                  differently, e.g. along a row.       */
+#define NAV_TURN_OK_RAD 0.087f /* T30: heading error < 5 deg            */
+#define NAV_NEAR_M 0.5f        /* T31: start ramping down this close    */
+#define NAV_AT_POINT_M 0.10f   /* T32: arrived (waypoints, home)        */
+#define NAV_AT_SHORT_M 0.02f   /* T32: arrived (short relative moves)   */
+#define CAL_SETTLE_MS 100      /* E30: let fusion see a bias request    */
+#define SPIKE_MOVE_M 0.20f     /* G_SPIKE 45: "move a bit" TODO: value  */
+#define SEED_OFFSET_M 0.15f    /* G_SEED 50: spike->outlet TODO: value  */
+#define TILT_RATE_MAX 0.35f    /* T70: tilt rate alarm, rad/s (20 deg/s)*/
+#define TILT_RATE_OK 0.09f     /* T71: calm below this, rad/s (5 deg/s) */
+#define TILT_SETTLE_MS 1000    /* T71: calm this long                   */
+
+/* ---- driving (motor velocity mode, m/s per track) ------------------- */
+#define TRACK_WIDTH_M 0.30f /* TODO: measure, track centre to centre     */
+#define CRUISE_MPS                                                             \
+  0.12f                     /* 31: forward speed (top speed ~0.16 m/s,         \
+                               leaves headroom for the outer track)      */
+#define MIN_MPS 0.03f       /* 32: slowest speed while ramping down      */
+#define TURN_MPS 0.06f      /* 30: track speed when turning in place     */
+#define TURN_SLOW_RAD 0.5f  /* 30: slow the turn below this error        */
+#define TRACK_MAX_MPS 0.15f /* per-track clamp (no-load max 0.161)       */
+#define PP_LOOKAHEAD_M 1.0f /* pure pursuit look-ahead along the leg     */
+#define PP_MAX_CURV 3.0f    /* 1/m: tightest arc (radius 0.33 m)         */
+
+/* ---- obstacle reaction (ultrasonic, distances from the sensors) ------ */
+#define OBST_FRONT_MM 500        /* front blocked below this                  */
+#define OBST_FRONT_CLEAR_MM 700  /* ... and clear again above this          */
+#define OBST_SIDE_MM 300         /* side (P / S) blocked below this           */
+#define AVOID_WAIT_MS 2000       /* stop first: people / animals move away    */
+#define AVOID_EXTRA_RAD 0.35f    /* keep turning ~20 deg past "front clear"   */
+#define AVOID_MAX_TURN_RAD 3.14f /* turned 180 deg and still blocked: back */
+#define AVOID_CLEAR_M 0.50f      /* then drive straight this far, then rejoin */
+#define AVOID_BACK_M 0.30f       /* 1 1 1: reverse this far (no rear sensor!) */
+#define AVOID_MAX_TRIES 6        /* detours per leg, then skip the point      */
+#define AVOID_MAX_OFFLINE_M 2.0f /* detour this far off the leg line: skip */
+#define LEG_TIMEOUT_BASE_MS 60000 /* leg timeout = this + 3x the cruise time   \
+                                   */
 
 /* ---- events from interrupts and other tasks ------------------------- */
 #define EV_LS_DOWN (1u << 0)       /* set by spike_ls_isr(true)        */
@@ -80,6 +126,46 @@ static chart_t g_safe = {"G_SAFE", 100, true, 0};
 static bool init_done, plantable, seed_fault, last_point;
 static int n;
 
+static void drive_stop(void); /* G_NAV helpers, used by G_TILT too */
+
+/* ---- pose from the fusion task, refreshed every mission tick -------- */
+static fusion_state_t fs;
+static bool have_fs;
+
+static float wrap_pi(float a) {
+  while (a > 3.14159265f)
+    a -= 6.28318531f;
+  while (a < -3.14159265f)
+    a += 6.28318531f;
+  return a;
+}
+
+/* ---- seeding points (lat/lon, degrees) ------------------------------ */
+typedef struct {
+  double lat_deg, lon_deg;
+} waypoint_t;
+
+/* TODO: fill in the real points (or load them from the grid).
+ * {0, 0} = "no point" placeholder: the mission then goes straight home. */
+static const waypoint_t points[] = {
+    {0.0, 0.0},
+};
+#define N_POINTS ((int)(sizeof points / sizeof points[0]))
+static int point_idx;        /* next point to visit */
+static float home_x, home_y; /* where the robot was when G_INIT finished */
+
+/* Next seeding point in the fusion x/y frame. false = none left. */
+static bool next_point(float *x, float *y) {
+  while (point_idx < N_POINTS) {
+    const waypoint_t *w = &points[point_idx++];
+    if (w->lat_deg == 0.0 && w->lon_deg == 0.0)
+      continue; /* placeholder */
+    if (fusion_latlon_to_xy(&fs, w->lat_deg, w->lon_deg, x, y))
+      return true;
+  }
+  return false;
+}
+
 /* ======================================================================= */
 /* G_TILT - parallel to G_NAV. Returns true while G_NAV is frozen.         */
 /* ======================================================================= */
@@ -89,19 +175,30 @@ static bool tilt_tick(void) {
     if (entered(&g_tilt)) {
       /* 70: monitor tilt rate (small slope change ok) */
     }
-    bool tilt_rate_high = false; /* TODO T70: |dtheta/dt| > dtheta_max */
+    /* T70: |dtheta/dt| > dtheta_max (roll/pitch rate = gyro x/y, robot frame)
+     */
+    bool tilt_rate_high =
+        have_fs && hypotf(fs.gyro_rads[0], fs.gyro_rads[1]) > TILT_RATE_MAX;
     if (tilt_rate_high)
       go(&g_tilt, 71);
     return false;
 
-  case 71:
+  case 71: {
+    static TickType_t calm_since;
     if (entered(&g_tilt)) {
       /* 71: tiltAlarm:=1; drives stop; F/G_NAV:{} */
+      calm_since = xTaskGetTickCount();
+      drive_stop();
     }
-    bool settled = false; /* TODO T71: |dtheta/dt| < dtheta_ok for t_settle */
+    /* T71: |dtheta/dt| < dtheta_ok for t_settle */
+    if (!have_fs || hypotf(fs.gyro_rads[0], fs.gyro_rads[1]) > TILT_RATE_OK)
+      calm_since = xTaskGetTickCount();
+    bool settled = (xTaskGetTickCount() - calm_since) * portTICK_PERIOD_MS >=
+                   TILT_SETTLE_MS;
     if (settled)
       go(&g_tilt, 72);
     return true;
+  }
 
   case 72:
     if (entered(&g_tilt)) {
@@ -117,10 +214,245 @@ static bool tilt_tick(void) {
 /* ======================================================================= */
 /* G_NAV                                                                   */
 /* ======================================================================= */
-static void nav_start(void) /* TODO: pass the target point */
-{
+/* Obstacle-reaction state (see avoid_tick below). */
+typedef enum { AV_NONE, AV_WAIT, AV_BACK, AV_TURN, AV_CLEAR } avoid_t;
+static avoid_t av;
+static int av_tries;     /* detours on this leg */
+static bool nav_blocked; /* leg given up: G_MAIN skips the point */
+
+/* Target of the current G_NAV run, fusion x/y frame (m), and where the leg
+ * started (pure pursuit follows the straight line start -> target). */
+static float tgt_x, tgt_y, tgt_at_m, tgt_near_m;
+static float leg_x, leg_y;
+static TickType_t leg_t0;
+static uint32_t leg_timeout_ms;
+
+static void drive(float port_mps, float stbd_mps) {
+  motor_set_velocities(port_mps, stbd_mps);
+}
+static void drive_stop(void) { motor_set_velocities(0.0f, 0.0f); }
+
+static void nav_start(float x, float y, float at_m, float near_m) {
+  leg_x = fs.x_m;
+  leg_y = fs.y_m;
+  tgt_x = x;
+  tgt_y = y;
+  leg_t0 = xTaskGetTickCount();
+  leg_timeout_ms =
+      LEG_TIMEOUT_BASE_MS +
+      (uint32_t)(3000.0f * hypotf(x - leg_x, y - leg_y) / CRUISE_MPS);
+  tgt_at_m = at_m;
+  tgt_near_m = near_m;
+  av = AV_NONE;
+  av_tries = 0;
+  nav_blocked = false;
   go(&g_nav, 30);
   go(&g_tilt, 70);
+}
+
+/* Drive dist_m straight ahead of the current pose (short moves). */
+static void nav_start_ahead(float dist_m) {
+  nav_start(fs.x_m + dist_m * cosf(fs.yaw_rad),
+            fs.y_m + dist_m * sinf(fs.yaw_rad), NAV_AT_SHORT_M, 0.5f * dist_m);
+}
+
+/* Distance and heading error to the target. */
+static float nav_dist(void) { return hypotf(tgt_x - fs.x_m, tgt_y - fs.y_m); }
+static float nav_heading_err(void) {
+  return wrap_pi(atan2f(tgt_y - fs.y_m, tgt_x - fs.x_m) - fs.yaw_rad);
+}
+
+/* Pure pursuit along the leg at forward speed v (m/s).
+ * Look-ahead point = the robot's projection on the leg line + PP_LOOKAHEAD_M,
+ * but never past the target. Arc curvature k = 2 y / L^2, with y the point's
+ * sideways offset in the robot frame (+ = left) and L its distance.
+ * Tracks: port (left) = v (1 - k W/2), stbd (right) = v (1 + k W/2). */
+static void pure_pursuit(float v) {
+  float lx = tgt_x - leg_x, ly = tgt_y - leg_y;
+  float len = hypotf(lx, ly);
+  float px = tgt_x, py = tgt_y; /* look-ahead point */
+  if (len > 1e-3f) {
+    float ux = lx / len, uy = ly / len;
+    float along = (fs.x_m - leg_x) * ux + (fs.y_m - leg_y) * uy;
+    float s = along + PP_LOOKAHEAD_M;
+    if (s < len) {
+      px = leg_x + s * ux;
+      py = leg_y + s * uy;
+    }
+  }
+  float dx = px - fs.x_m, dy = py - fs.y_m;
+  float c = cosf(fs.yaw_rad), sn = sinf(fs.yaw_rad);
+  float y_r = -sn * dx + c * dy; /* sideways offset, + = left */
+  float L2 = dx * dx + dy * dy;
+  float k = (L2 > 1e-4f) ? 2.0f * y_r / L2 : 0.0f;
+  if (k > PP_MAX_CURV)
+    k = PP_MAX_CURV;
+  if (k < -PP_MAX_CURV)
+    k = -PP_MAX_CURV;
+  float port = v * (1.0f - k * TRACK_WIDTH_M * 0.5f);
+  float stbd = v * (1.0f + k * TRACK_WIDTH_M * 0.5f);
+  float m = fmaxf(fabsf(port), fabsf(stbd)); /* keep the ratio if clamped */
+  if (m > TRACK_MAX_MPS) {
+    port *= TRACK_MAX_MPS / m;
+    stbd *= TRACK_MAX_MPS / m;
+  }
+  drive(port, stbd);
+}
+
+/* ---- obstacle reaction ------------------------------------------------
+ * Table (ultrasonic P / F / S, 1 = obstacle):
+ *   P F S                P F S
+ *   0 0 0  FWD           1 0 0  FWD
+ *   0 0 1  FWD           1 0 1  FWD
+ *   0 1 0  turn P or S   1 1 0  turn S
+ *   0 1 1  turn P        1 1 1  back up, then turn
+ * Sequence when F is set: stop and WAIT (it may move away) -> TURN in place
+ * until the front is clear (+ a margin) -> drive CLEAR straight ahead ->
+ * back to pure pursuit, which steers back onto the leg line by itself.
+ * Only for real legs (waypoints, home), not the short spike/seed moves.
+ * A missing ultrasonic reading counts as clear (G_SAFE watches sensors). */
+static int av_dir; /* +1 turn left (towards P), -1 right (S) */
+static float av_yaw0, av_x0, av_y0, av_clear_yaw;
+static bool av_front_clear_seen;
+static TickType_t av_t0;
+static bool obst_p, obst_f, obst_s;
+static uint32_t dist_p, dist_s; /* mm, UINT32_MAX = nothing seen */
+
+static void read_obstacles(void) {
+  ultrasonic_reading_t u;
+  if (!ultrasonic_get_latest(&u, 0)) {
+    obst_p = obst_f = obst_s = false;
+    dist_p = dist_s = UINT32_MAX;
+    return;
+  }
+  const ultrasonic_channel_t *f = &u.ch[ULTRASONIC_FRONT];
+  const ultrasonic_channel_t *pp = &u.ch[ULTRASONIC_P];
+  const ultrasonic_channel_t *ss = &u.ch[ULTRASONIC_S];
+  /* front with hysteresis: blocked below 500 mm, clear again above 700 mm */
+  uint32_t lim = obst_f ? OBST_FRONT_CLEAR_MM : OBST_FRONT_MM;
+  obst_f = f->filtered_valid && f->filtered_mm < lim;
+  dist_p = pp->filtered_valid ? pp->filtered_mm : UINT32_MAX;
+  dist_s = ss->filtered_valid ? ss->filtered_mm : UINT32_MAX;
+  obst_p = dist_p < OBST_SIDE_MM;
+  obst_s = dist_s < OBST_SIDE_MM;
+}
+
+/* Which way to turn away from a front obstacle (table above). */
+static int avoid_direction(void) {
+  if (obst_p && !obst_s)
+    return -1; /* 1 1 0: turn S */
+  if (obst_s && !obst_p)
+    return +1; /* 0 1 1: turn P */
+  /* 0 1 0 (or 1 1 1 after backing up): the side with more room; if equal,
+   * the side the target is on */
+  if (dist_p != dist_s)
+    return dist_p > dist_s ? +1 : -1;
+  return nav_heading_err() >= 0.0f ? +1 : -1;
+}
+
+static float yaw_turned(void) { return fabsf(wrap_pi(fs.yaw_rad - av_yaw0)); }
+
+/* Distance of the robot from the leg line (start -> target). */
+static float leg_offline(void) {
+  float lx = tgt_x - leg_x, ly = tgt_y - leg_y, len = hypotf(lx, ly);
+  if (len < 1e-3f)
+    return 0.0f;
+  return fabsf(((fs.x_m - leg_x) * ly - (fs.y_m - leg_y) * lx) / len);
+}
+
+/* Returns true while the obstacle reaction is driving the motors. */
+static bool avoid_tick(void) {
+  read_obstacles();
+  if (tgt_at_m < NAV_AT_POINT_M)
+    return false; /* short spike / seed move: no reaction */
+
+  /* Give up on this leg: detour too wide, or taking far too long. */
+  if (leg_offline() > AVOID_MAX_OFFLINE_M ||
+      (xTaskGetTickCount() - leg_t0) * portTICK_PERIOD_MS > leg_timeout_ms) {
+    nav_blocked = true;
+    drive_stop();
+    return true;
+  }
+
+  switch (av) {
+  case AV_NONE:
+    if (!obst_f)
+      return false; /* 0 0 0, 0 0 1, 1 0 0, 1 0 1: FWD */
+    if (++av_tries > AVOID_MAX_TRIES) {
+      nav_blocked = true; /* G_NAV stops (33), G_MAIN skips the point */
+      drive_stop();
+      return true;
+    }
+    printf("obstacle P%d F%d S%d, detour %d\n", obst_p, obst_f, obst_s,
+           av_tries);
+    av = AV_WAIT;
+    av_t0 = xTaskGetTickCount();
+    drive_stop();
+    return true;
+
+  case AV_WAIT:
+    drive_stop();
+    if (!obst_f) { /* it moved away: carry on, no detour */
+      av = AV_NONE;
+      av_tries--;
+      return false;
+    }
+    if ((xTaskGetTickCount() - av_t0) * portTICK_PERIOD_MS < AVOID_WAIT_MS)
+      return true;
+    av_x0 = fs.x_m;
+    av_y0 = fs.y_m;
+    if (obst_p && obst_s) {
+      av = AV_BACK; /* 1 1 1: back up */
+    } else {
+      av = AV_TURN;
+      av_dir = avoid_direction();
+      av_yaw0 = fs.yaw_rad;
+      av_front_clear_seen = false;
+    }
+    return true;
+
+  case AV_BACK:
+    drive(-MIN_MPS * 2.0f, -MIN_MPS * 2.0f);
+    if (hypotf(fs.x_m - av_x0, fs.y_m - av_y0) >= AVOID_BACK_M) {
+      av = AV_TURN;
+      av_dir = avoid_direction();
+      av_yaw0 = fs.yaw_rad;
+      av_front_clear_seen = false;
+    }
+    return true;
+
+  case AV_TURN:
+    drive(-av_dir * TURN_MPS, av_dir * TURN_MPS);
+    if (!obst_f && !av_front_clear_seen) {
+      av_front_clear_seen = true;
+      av_clear_yaw = fs.yaw_rad;
+    }
+    if (av_front_clear_seen &&
+        fabsf(wrap_pi(fs.yaw_rad - av_clear_yaw)) >= AVOID_EXTRA_RAD) {
+      av = AV_CLEAR;
+      av_x0 = fs.x_m;
+      av_y0 = fs.y_m;
+      av_yaw0 = fs.yaw_rad;
+    } else if (!av_front_clear_seen && yaw_turned() >= AVOID_MAX_TURN_RAD) {
+      av = AV_BACK; /* boxed in on this side: back up, try again */
+      av_x0 = fs.x_m;
+      av_y0 = fs.y_m;
+    }
+    return true;
+
+  case AV_CLEAR:
+    if (obst_f) { /* blocked again: start over (counts as a new detour) */
+      av = AV_NONE;
+      return avoid_tick();
+    }
+    drive(CRUISE_MPS, CRUISE_MPS); /* straight, along the new heading */
+    if (hypotf(fs.x_m - av_x0, fs.y_m - av_y0) >= AVOID_CLEAR_M) {
+      av = AV_NONE; /* pure pursuit takes over and rejoins the leg line */
+      return false;
+    }
+    return true;
+  }
+  return false;
 }
 
 static run_t nav_tick(void) {
@@ -131,18 +463,40 @@ static run_t nav_tick(void) {
   case 30:
     if (entered(&g_nav)) {
       /* E30: n:=0; seedFault:=0; plantable:=0; point # in grid? */
+      av = AV_NONE;
     }
-    /* E30: turn towards next point */
-    bool turn_ok = false; /* TODO T30: IMU: turn ok */
-    if (turn_ok)
+    /* Don't turn while fusion is re-measuring the gyro bias (G_MAIN 21). */
+    if (!have_fs || time_in_step_ms(&g_nav) < CAL_SETTLE_MS || fs.calibrating) {
+      drive_stop();
+      break;
+    }
+    /* E30: turn towards next point, in place. + error = turn left (CCW):
+     * port back, stbd forward. Slower near the end so it doesn't overshoot. */
+    float e = nav_heading_err();
+    bool turn_ok = fabsf(e) < NAV_TURN_OK_RAD; /* T30 */
+    if (turn_ok) {
       go(&g_nav, 31);
+      break;
+    }
+    float w = TURN_MPS * fminf(1.0f, fmaxf(0.3f, fabsf(e) / TURN_SLOW_RAD));
+    if (e > 0.0f)
+      drive(-w, w);
+    else
+      drive(w, -w);
     break;
 
   case 31:
     if (entered(&g_nav)) {
     }
-    /* 31: Drive: ramp drives up till max */
-    bool near_point = false; /* TODO T31: d < x m from point */
+    /* 31: Drive: ramp drives up till max (the motor velocity ramp does the
+     * ramping), steering by pure pursuit along the leg */
+    if (avoid_tick()) {
+      if (nav_blocked)
+        go(&g_nav, 33);
+      break;
+    }
+    pure_pursuit(CRUISE_MPS);
+    bool near_point = nav_dist() < tgt_near_m; /* T31: d < x m from point */
     if (near_point)
       go(&g_nav, 32);
     break;
@@ -150,23 +504,29 @@ static run_t nav_tick(void) {
   case 32:
     if (entered(&g_nav)) {
     }
-    /* 32: Drive: ramp down */
-    bool at_point = false; /* TODO T32: GPS: at point */
+    /* 32: Drive: ramp down, in proportion to the distance left */
+    if (avoid_tick()) {
+      if (nav_blocked)
+        go(&g_nav, 33);
+      break;
+    }
+    pure_pursuit(fmaxf(MIN_MPS, CRUISE_MPS * nav_dist() / tgt_near_m));
+    /* T32: at point (fused position) - or past it: the target is behind */
+    bool at_point =
+        nav_dist() < tgt_at_m || fabsf(nav_heading_err()) > 1.5707963f;
     if (at_point)
       go(&g_nav, 33);
     break;
 
   case 33:
-    /* S33: at last point? yes => lastPoint:=1, else lastPoint:=0; atPoint:=1 */
+    drive_stop();
+    /* S33: atPoint:=1 (or nav_blocked: gave up on this leg) (lastPoint is set
+     * by G_MAIN 21 when it takes the point; G_NAV is also used for the short
+     * moves in G_SPIKE / G_SEED) */
     return DONE;
   }
 
-  /* Obstacle reaction (ultrasonic P / F / S, 1 = obstacle), every tick:
-   *   P F S                P F S
-   *   0 0 0  FWD           1 0 0  FWD
-   *   0 0 1  FWD           1 0 1  FWD
-   *   0 1 0  turn P or S   1 1 0  turn S
-   *   0 1 1  turn P        1 1 1  back up      */
+  /* Obstacle reaction: avoid_tick() in steps 31 / 32 (table above it). */
   return RUNNING;
 }
 
@@ -233,7 +593,7 @@ static run_t spike_tick(void) {
   case 45:
     if (entered(&g_spike)) {
       /* 45: move a bit */
-      nav_start();
+      nav_start_ahead(SPIKE_MOVE_M);
     }
     if (nav_tick() == DONE)
       go(&g_spike, n >= 2 ? 49 : 40); /* T45a n>=2 / T45b n<2 */
@@ -259,7 +619,7 @@ static run_t seed_tick(void) {
   case 50:
     if (entered(&g_seed)) {
       /* E50: check weight; FWD offset dist */
-      nav_start();
+      nav_start_ahead(SEED_OFFSET_M);
     }
     if (nav_tick() == DONE)
       go(&g_seed, 51); /* offset_dist_reached */
@@ -346,9 +706,9 @@ static run_t init_tick(void) {
   }
   case 3: {
     if (entered(&g_init)) {
-      /* 3: init + cal IMU */
+      /* 3: init + cal IMU (fusion measures the gyro bias, keep still 2 s) */
     }
-    bool imu_ok = false; /* TODO T3: imu_ok */
+    bool imu_ok = have_fs && fs.calibrated && !fs.calibrating; /* T3 */
     if (imu_ok)
       go(&g_init, 4);
     break;
@@ -359,25 +719,22 @@ static run_t init_tick(void) {
       /* 4: spike up */
     }
     if (event(EV_LS_UP))
-      go(&g_init, 5); /* T4: LS_up */
+      go(&g_init, 6); /* T4: LS_up (step 5 "move x dist" removed: the
+                         heading is no longer found by driving) */
     break;
 
-  case 5: {
-    if (entered(&g_init)) {
-      /* 5: move x dist */
-    }
-    bool moved = false; /* TODO T5: x dist moved */
-    if (moved)
-      go(&g_init, 6);
-    break;
-  }
   case 6: {
     if (entered(&g_init)) {
-      /* 6: find heading */
+      /* 6: set heading: robot was placed facing START_YAW_RAD */
+      fusion_set_heading(START_YAW_RAD);
     }
-    bool heading_found = false; /* TODO T6: heading found */
-    if (heading_found)
+    /* T6: heading set and GPS origin known (waypoints need it) */
+    bool heading_found = have_fs && fs.status == NAV_RUNNING && fs.have_origin;
+    if (heading_found) {
+      home_x = fs.x_m;
+      home_y = fs.y_m;
       go(&g_init, 9);
+    }
     break;
   }
   case 9:
@@ -391,8 +748,11 @@ static run_t init_tick(void) {
 /* G_MAIN                                                                  */
 /* ======================================================================= */
 static void main_tick(void) {
+  have_fs = fusion_get_latest(&fs, 0);
+
   /* F/G_MAIN:{20} and F/G_INIT:{9} while G_SAFE is in 101 or 102 */
   if (state(EV_ABORT)) {
+    motor_stop_all();
     if (g_main.step != 20)
       go(&g_main, 20);
     if (g_init.step != 9)
@@ -418,10 +778,26 @@ static void main_tick(void) {
   case 21:
     if (entered(&g_main)) {
       /* 21: navigate to point (G_NAV) */
-      nav_start();
+      /* Robot is stopped here: re-measure the gyro bias (keeps heading and
+       * position); G_NAV 30 waits until it is done (~2 s). */
+      fusion_request_calibration();
+      float x, y;
+      if (!next_point(&x, &y)) { /* no points left */
+        last_point = true;
+        go(&g_main, 25);
+        break;
+      }
+      last_point = (point_idx >= N_POINTS);
+      nav_start(x, y, NAV_AT_POINT_M, NAV_NEAR_M);
     }
-    if (nav_tick() == DONE)
-      go(&g_main, 22); /* atPoint */
+    if (nav_tick() == DONE) {
+      if (nav_blocked) { /* obstacle on the way / on the point: skip it */
+        printf("point %d skipped: blocked\n", point_idx);
+        go(&g_main, 24);
+      } else {
+        go(&g_main, 22); /* atPoint */
+      }
+    }
     break;
 
   case 22:
@@ -455,7 +831,7 @@ static void main_tick(void) {
   case 25:
     if (entered(&g_main)) {
       /* 25: go home (G_NAV) */
-      nav_start();
+      nav_start(home_x, home_y, NAV_AT_POINT_M, NAV_NEAR_M);
     }
     nav_tick();
     break;

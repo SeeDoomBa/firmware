@@ -1,7 +1,7 @@
 #include "imu.h"
 
-#include "hardware/gpio.h"
 #include "hardware/i2c.h"
+#include "i2c_bus.h"
 #include "pico/stdlib.h"
 #include "queue.h"
 
@@ -30,6 +30,15 @@
 
 #define I2C_TIMEOUT_US 2000
 #define MAX_CONSEC_ERRORS 10
+
+// I2C0 is shared with the ADS1115 (motor current sense): every transaction
+// holds the bus lock (i2c_bus.h). Wait at most this long for the other user.
+#define I2C_LOCK_TIMEOUT_MS 10
+
+// The shared-bus module only knows I2C0 on GP4/GP5.
+#if IMU_SDA_PIN != I2C_BUS0_SDA_PIN || IMU_SCL_PIN != I2C_BUS0_SCL_PIN
+#error "IMU pins must match the shared I2C0 bus pins in i2c_bus.h"
+#endif
 
 // ---- Full-scale / rate tables
 // ------------------------------------------------
@@ -95,19 +104,39 @@ static QueueHandle_t s_stream; // every sample, one consumer
 static imu_status_t s_status;
 static uint8_t s_addr;
 
-// ---- I2C helpers
+// ---- I2C helpers (one locked transaction each)
 // --------------------------------------------------------------
-static bool reg_write(uint8_t reg, uint8_t val) {
-  uint8_t buf[2] = {reg, val};
-  return i2c_write_timeout_us(IMU_I2C, s_addr, buf, 2, false, I2C_TIMEOUT_US) ==
-         2;
+static bool bus_lock(void) {
+  if (i2c_bus0_lock(pdMS_TO_TICKS(I2C_LOCK_TIMEOUT_MS)))
+    return true;
+  taskENTER_CRITICAL();
+  s_status.lock_timeouts++;
+  taskEXIT_CRITICAL();
+  return false;
 }
 
-static bool reg_read(uint8_t reg, uint8_t *dst, size_t len) {
-  if (i2c_write_timeout_us(IMU_I2C, s_addr, &reg, 1, true, I2C_TIMEOUT_US) != 1)
+static bool reg_write(uint8_t reg, uint8_t val) {
+  uint8_t buf[2] = {reg, val};
+  if (!bus_lock())
     return false;
-  return i2c_read_timeout_us(IMU_I2C, s_addr, dst, len, false,
-                             I2C_TIMEOUT_US + (uint32_t)len * 30) == (int)len;
+  bool ok =
+      i2c_write_timeout_us(IMU_I2C, s_addr, buf, 2, false, I2C_TIMEOUT_US) == 2;
+  i2c_bus0_unlock();
+  return ok;
+}
+
+// Register pointer write + read as ONE locked transaction (repeated start),
+// so the ADS1115 can never get in between.
+static bool reg_read(uint8_t reg, uint8_t *dst, size_t len) {
+  if (!bus_lock())
+    return false;
+  bool ok =
+      i2c_write_timeout_us(IMU_I2C, s_addr, &reg, 1, true, I2C_TIMEOUT_US) ==
+          1 &&
+      i2c_read_timeout_us(IMU_I2C, s_addr, dst, len, false,
+                          I2C_TIMEOUT_US + (uint32_t)len * 30) == (int)len;
+  i2c_bus0_unlock();
+  return ok;
 }
 
 // Empty the FIFO and restart it (bypass mode clears it).
@@ -153,14 +182,6 @@ static bool imu_probe_and_config(void) {
   return true;
 }
 
-static void imu_hw_init(void) {
-  i2c_init(IMU_I2C, IMU_I2C_HZ);
-  gpio_set_function(IMU_SDA_PIN, GPIO_FUNC_I2C);
-  gpio_set_function(IMU_SCL_PIN, GPIO_FUNC_I2C);
-  gpio_pull_up(IMU_SDA_PIN); // the Adafruit board has its own pull-ups too
-  gpio_pull_up(IMU_SCL_PIN);
-}
-
 // ---- Sample-period estimate -------------------------------------------------
 // The chip's ODR comes from its own oscillator and can be off by a percent or
 // so. Count samples against the Pico clock over windows of >= 2 s and smooth.
@@ -193,7 +214,6 @@ static void rate_update(rate_est_t *r, uint64_t now, uint32_t new_samples) {
 // -----------------------------------------------------------------------
 static void imu_task(void *arg) {
   (void)arg;
-  imu_hw_init();
 
   rate_est_t rate = {.period_s = 1.0f / ODR_NOMINAL_HZ};
   uint32_t seq = 0;
@@ -332,6 +352,10 @@ static void imu_task(void *arg) {
 // ---- Public API
 // -----------------------------------------------------------------
 void imu_start(UBaseType_t priority) {
+  // Shared I2C0 setup (pins, 400 kHz, pull-ups, lock). Idempotent, so the
+  // motor module may call it too; must run before the scheduler starts.
+  i2c_bus0_init();
+
   s_latest = xQueueCreate(1, sizeof(imu_sample_t));
   s_stream = xQueueCreate(IMU_QUEUE_LEN, sizeof(imu_sample_t));
   configASSERT(s_latest && s_stream);

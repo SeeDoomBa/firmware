@@ -20,9 +20,8 @@
 #ifndef IMU_SCL_PIN
 #define IMU_SCL_PIN 5 // TODO: confirm against the schematic
 #endif
-#ifndef IMU_I2C_HZ
-#define IMU_I2C_HZ 400000 // LSM6DS3TR-C max is 400 kHz
-#endif
+// Bus speed and pull-ups are set by the shared I2C0 module (i2c_bus.h,
+// I2C_BUS0_BAUD_HZ, 400 kHz = LSM6DS3TR-C max). Pins must match it.
 
 // ---- Sensor settings -------------------------------------------------------
 // ODR code for CTRL1_XL / CTRL2_G / FIFO_CTRL5:
@@ -77,10 +76,12 @@ typedef struct {
   uint32_t i2c_errors;
   uint32_t fifo_overruns; // FIFO filled up before it was read: samples lost
   uint32_t reinits;
-  float odr_hz; // measured sample rate
+  uint32_t lock_timeouts; // shared I2C0 bus busy > I2C_LOCK_TIMEOUT_MS
+  float odr_hz;           // measured sample rate
 } imu_status_t;
 
-// Creates the queues and the "imu" task. Call before vTaskStartScheduler().
+// Sets up the shared I2C0 bus (i2c_bus0_init), creates the queues and the
+// "imu" task. Call before vTaskStartScheduler().
 void imu_start(UBaseType_t priority);
 
 // Latest sample (non-destructive, any number of readers).
