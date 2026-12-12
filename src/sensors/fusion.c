@@ -111,6 +111,11 @@ typedef struct {
   bool have_odom;
   float odom_last; // last mean track distance
   uint32_t last_gps_seq;
+  // heading correction from the GPS track: start of the current straight
+  bool trk_started;
+  float trk_e, trk_n; // GPS position there
+  float trk_gyro_yaw; // gyro yaw there
+  float trk_odom;     // mean track distance there
 } nav_t;
 
 static void nav_reset(nav_t *n, fusion_state_t *st) {
@@ -121,9 +126,43 @@ static void nav_reset(nav_t *n, fusion_state_t *st) {
   st->yaw_rad = 0.0f;
   st->v_mps = 0.0f;
   st->gps_fixes_used = 0;
+  st->heading_corrections = 0;
+  st->last_heading_corr_rad = 0.0f;
   st->have_origin = false;
   st->origin_lat_deg = st->origin_lon_deg = 0.0;
   st->origin_x_m = st->origin_y_m = 0.0f;
+}
+
+// Heading from the GPS track. Called for every good fix while the heading is
+// known. A straight stretch restarts whenever the robot turns; once the GPS
+// shows FUSION_TRACK_DIST_M of straight travel, the GPS direction is compared
+// with the mean gyro heading along it and FUSION_HEADING_GAIN of the error is
+// corrected. The odometry must agree that the robot drove forward that far
+// (so reversing or GPS wander while standing still can't fake a heading).
+static void heading_from_track(nav_t *n, fusion_state_t *st, float e,
+                               float no) {
+  bool turned = fabsf(n->gyro_yaw - n->trk_gyro_yaw) > FUSION_TRACK_MAX_TURN;
+  if (n->trk_started && !turned) {
+    float de = e - n->trk_e, dn = no - n->trk_n;
+    float dist = sqrtf(de * de + dn * dn);
+    if (dist < FUSION_TRACK_DIST_M)
+      return; // keep collecting
+    bool forward = !n->have_odom || (n->odom_last - n->trk_odom) > 0.7f * dist;
+    if (forward) {
+      float mid = 0.5f * (n->gyro_yaw + n->trk_gyro_yaw);
+      float err = wrap_pi(atan2f(dn, de) - (mid + n->yaw_offset));
+      float corr = FUSION_HEADING_GAIN * err;
+      n->yaw_offset += corr;
+      st->heading_corrections++;
+      st->last_heading_corr_rad = corr;
+    }
+  }
+  // (re)start a straight stretch here
+  n->trk_started = true;
+  n->trk_e = e;
+  n->trk_n = no;
+  n->trk_gyro_yaw = n->gyro_yaw;
+  n->trk_odom = n->odom_last;
 }
 
 static void nav_gps(nav_t *n, fusion_state_t *st) {
@@ -156,7 +195,10 @@ static void nav_gps(nav_t *n, fusion_state_t *st) {
     return;
   }
 
-  // Heading known: odometry carries the position, GPS pulls it slowly.
+  // Heading known: correct it slowly from the GPS track ...
+  heading_from_track(n, st, e, no);
+
+  // ... odometry carries the position, GPS pulls it slowly.
   float k = n->have_odom ? FUSION_GPS_GAIN : 1.0f; // no odometry -> follow GPS
   st->x_m += k * (e - st->x_m);
   st->y_m += k * (no - st->y_m);
@@ -271,6 +313,7 @@ static void fusion_task(void *arg) {
         s_heading_pending = false;
         nav.yaw_offset = s_heading_value - nav.gyro_yaw;
         nav.heading_known = true;
+        nav.trk_started = false; // new heading: start a fresh straight
       }
       st.yaw_rad = wrap_pi(nav.gyro_yaw + nav.yaw_offset);
 

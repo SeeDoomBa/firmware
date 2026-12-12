@@ -31,7 +31,11 @@
 #define START_YAW_RAD                                                          \
   1.5707963f                   /* robot is placed facing NORTH at start        \
                                   (0 = east, CCW +). Change if placed          \
-                                  differently, e.g. along a row.       */
+                                  differently, e.g. along a row. Placing       \
+                                  it within ~10-20 deg is enough: fusion       \
+                                  corrects the heading from the GPS track      \
+                                  on every straight >= 8 m (seeding rows),     \
+                                  not on short zigzag legs.            */
 #define NAV_TURN_OK_RAD 0.087f /* T30: heading error < 5 deg            */
 #define NAV_NEAR_M 0.5f        /* T31: start ramping down this close    */
 #define NAV_AT_POINT_M 0.10f   /* T32: arrived (waypoints, home)        */
@@ -725,7 +729,8 @@ static run_t init_tick(void) {
 
   case 6: {
     if (entered(&g_init)) {
-      /* 6: set heading: robot was placed facing START_YAW_RAD */
+      /* 6: set heading: robot was placed facing START_YAW_RAD (roughly is
+       * fine; 8 m straights of GPS track correct it while driving) */
       fusion_set_heading(START_YAW_RAD);
     }
     /* T6: heading set and GPS origin known (waypoints need it) */

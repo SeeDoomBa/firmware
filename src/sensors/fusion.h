@@ -4,6 +4,8 @@
 //   heading   = integrated yaw rate from all three gyro axes (correct on
 //               slopes and upside down; bias removed at startup / each stop).
 //               The starting heading is set BY HAND: fusion_set_heading().
+//               After that, 8 m straight stretches of GPS track slowly
+//               correct it (gyro drift, a slightly wrong start heading).
 //   position  = track odometry along that heading, pulled slowly towards GPS
 //   velocity  = from the track odometry (smoothed)
 //   roll/pitch = gyro + accelerometer (complementary filter)
@@ -52,6 +54,23 @@
 #ifndef FUSION_GPS_MAX_HDOP
 #define FUSION_GPS_MAX_HDOP 4.0f // ignore fixes worse than this
 #endif
+// ---- Heading correction from the GPS track
+// -----------------------------------------
+// While the heading is known, every straight stretch of FUSION_TRACK_DIST_M
+// (gyro turned < FUSION_TRACK_MAX_TURN, odometry says driven forward) compares
+// the GPS direction with the gyro heading and corrects part of the error.
+// Corrects gyro drift and a slightly wrong starting heading. Set the gain to
+// 0 to switch it off.
+#ifndef FUSION_TRACK_DIST_M
+#define FUSION_TRACK_DIST_M 8.0f // GPS straight-line distance per measurement
+#endif
+#ifndef FUSION_TRACK_MAX_TURN
+#define FUSION_TRACK_MAX_TURN 0.2f // rad (~11 deg): turned more -> restart
+#endif
+#ifndef FUSION_HEADING_GAIN
+#define FUSION_HEADING_GAIN 0.3f // correct 30 % of the measured error
+#endif
+
 #ifndef FUSION_MIN_COS_PITCH
 #define FUSION_MIN_COS_PITCH 0.1f // clamp near pitch +-90 deg (~84 deg)
 #endif
@@ -90,6 +109,8 @@ typedef struct {
   float origin_x_m; // ... is at this point in the world frame
   float origin_y_m;
   uint32_t gps_fixes_used;
+  uint32_t heading_corrections; // GPS-track heading corrections applied
+  float last_heading_corr_rad;  // size of the last one (+ = yaw increased)
 
   // Corrected IMU data, ROBOT frame
   float gyro_rads[3];
