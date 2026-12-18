@@ -1,0 +1,881 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Seedoomba HMI</title>
+<meta name="claude:search" content="Operator control panel (HMI) for the Seedoomba autonomous seed-planting robot. Shows the live step of each GRAFCET sequence chart, telemetry (battery, temperature, currents, tilt), pass/fail flags like plantable and seedFault, and has GO / FOUND / CLEARED / E-STOP buttons. Errors raise a blocking popup; warnings are logged with timestamps on a clearable page. Looks like an industrial SCADA / Siemens TIA Portal HMI screen. Runs on a built-in simulator and can connect to the robot over WebSocket.">
+<style>
+/* ---- shared design tokens + base (dark industrial HMI, light fallback) ---- */
+:root{
+  --bg:#0c1116; --panel:#141c24; --panel2:#1b2630; --line:#273340;
+  --ink:#e8eef4; --dim:#8da2b5; --mono:#cfe3f2;
+  --run:#2fd27a; --idle:#4a5a6a; --warn:#ffb020; --err:#ff4d58; --info:#4aa3ff; --acc:#36c5f0;
+  --radius:10px; --mono-f:"SFMono-Regular",ui-monospace,"Cascadia Mono",Menlo,Consolas,monospace;
+}
+@media (prefers-color-scheme:light){
+  :root{--bg:#eef2f6;--panel:#fff;--panel2:#f3f6f9;--line:#d6dee6;--ink:#17222c;--dim:#5a6b7a;--mono:#1a2d3d;}
+}
+*{box-sizing:border-box}
+html,body{margin:0;background:var(--bg);color:var(--ink);
+  font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;font-size:15px}
+h1,h2,h3{margin:0;font-weight:650}
+button{font:inherit;cursor:pointer;border:none;border-radius:8px}
+.mono{font-family:var(--mono-f)}
+.hide{display:none!important}
+@media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
+</style>
+</head>
+<body>
+
+<!-- ============ TOP BAR ============ -->
+<style>
+.top{display:flex;align-items:center;gap:14px;padding:10px 16px;background:var(--panel);
+  border-bottom:1px solid var(--line);flex-wrap:wrap;position:sticky;top:0;z-index:20}
+.brand{font-weight:750;letter-spacing:.5px;font-size:17px}
+.brand span{color:var(--acc)}
+.conn{display:flex;align-items:center;gap:8px;margin-left:auto;font-size:13px}
+.dot{width:9px;height:9px;border-radius:50%;background:var(--idle)}
+.dot.sim{background:var(--warn)} .dot.live{background:var(--run)}
+.conn input{background:var(--panel2);border:1px solid var(--line);color:var(--ink);
+  border-radius:6px;padding:5px 8px;width:168px;font-family:var(--mono-f);font-size:12px}
+.conn button{background:var(--panel2);color:var(--ink);border:1px solid var(--line);padding:5px 10px;font-size:12px}
+.clock{font-family:var(--mono-f);color:var(--dim);font-size:13px;min-width:74px;text-align:right}
+</style>
+<div class="top">
+  <div class="brand">SEE<span>DOOMBA</span> · HMI</div>
+  <div class="clock mono" id="clock">--:--:--</div>
+  <div class="conn">
+    <span class="dot sim" id="connDot"></span><span id="connTxt">SIMULATOR</span>
+    <input id="wsUrl" class="mono" placeholder="ws://192.168.4.1/ws" value="ws://192.168.4.1/ws">
+    <button id="connBtn">Connect</button>
+  </div>
+</div>
+
+<!-- ============ TABS ============ -->
+<style>
+.tabs{display:flex;gap:4px;padding:8px 16px 0;background:var(--panel);border-bottom:1px solid var(--line)}
+.tab{background:transparent;color:var(--dim);padding:9px 16px;border-radius:8px 8px 0 0;font-weight:600;border:1px solid transparent;border-bottom:none}
+.tab.on{color:var(--ink);background:var(--bg);border-color:var(--line)}
+.tab .badge{display:inline-block;min-width:18px;padding:0 5px;margin-left:6px;border-radius:10px;
+  background:var(--warn);color:#201400;font-size:11px;font-weight:700;text-align:center}
+.wrap{max-width:1180px;margin:0 auto;padding:16px}
+</style>
+<div class="tabs">
+  <button class="tab on" data-view="control">Control</button>
+  <button class="tab" data-view="manual">Manual</button>
+  <button class="tab" data-view="semi">Semi-auto</button>
+  <button class="tab" data-view="log">Warning Log <span class="badge hide" id="logBadge">0</span></button>
+</div>
+
+<!-- ============ CONTROL VIEW ============ -->
+<style>
+.banner{display:flex;gap:12px;flex-wrap:wrap;margin-bottom:14px}
+.bannerbox{flex:1;min-width:240px;background:var(--panel);border:1px solid var(--line);
+  border-left:5px solid var(--idle);border-radius:var(--radius);padding:14px 16px}
+.bannerbox .lab{color:var(--dim);font-size:12px;text-transform:uppercase;letter-spacing:.8px}
+.bannerbox .big{font-size:22px;font-weight:700;margin-top:3px}
+.bannerbox .sub{color:var(--dim);font-family:var(--mono-f);font-size:12px;margin-top:2px}
+.bb-run{border-left-color:var(--run)} .bb-err{border-left-color:var(--err)}
+.bb-warn{border-left-color:var(--warn)} .bb-idle{border-left-color:var(--idle)}
+
+.mpow{display:flex;align-items:center;gap:10px;padding:11px 14px;border-radius:var(--radius);margin-bottom:12px;font-weight:700;
+  background:rgba(47,210,122,.12);border:1px solid var(--run);color:var(--run)}
+.mpow.cut{background:rgba(255,77,88,.14);border-color:var(--err);color:var(--err)}
+.mpow .mp-note{margin-left:auto;font-weight:400;font-size:12px;color:var(--dim)}
+.cmds{display:flex;gap:10px;flex-wrap:wrap;margin-bottom:16px}
+.cmd{padding:13px 20px;font-weight:700;font-size:15px;color:#07131c;background:var(--acc);min-width:116px;
+  transition:transform .06s,filter .1s}
+.cmd:active{transform:translateY(1px)}
+.cmd.go{background:var(--run)} .cmd.found{background:var(--info);color:#06121f}
+.cmd.cleared{background:var(--warn);color:#201400} .cmd.estop{background:var(--err);color:#fff;margin-left:auto}
+.cmd.recharge{background:var(--panel2);color:var(--ink);border:1px solid var(--line);font-weight:600}
+.cmd.recharge.arm{border-color:var(--warn);color:var(--warn)}
+.cmd:disabled{background:var(--panel2);color:var(--idle);cursor:not-allowed;filter:none}
+
+.sec-title{font-size:12px;text-transform:uppercase;letter-spacing:1px;color:var(--dim);margin:18px 2px 8px}
+.grid{display:grid;gap:10px}
+.charts{grid-template-columns:repeat(auto-fill,minmax(188px,1fr))}
+.chart{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);padding:12px 13px;position:relative;overflow:hidden}
+.chart::before{content:"";position:absolute;left:0;top:0;bottom:0;width:4px;background:var(--idle)}
+.chart.act::before{background:var(--run)} .chart.frz::before{background:var(--err)}
+.chart .nm{font-weight:700;font-size:13px;letter-spacing:.5px}
+.chart .st{font-family:var(--mono-f);font-size:26px;font-weight:700;margin-top:4px;color:var(--mono)}
+.chart .sl{color:var(--dim);font-size:12.5px;margin-top:1px;min-height:17px}
+
+.tiles{grid-template-columns:repeat(auto-fill,minmax(130px,1fr))}
+.tile{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);padding:11px 13px}
+.tile .tl{color:var(--dim);font-size:11.5px;text-transform:uppercase;letter-spacing:.6px}
+.tile .tv{font-family:var(--mono-f);font-size:21px;font-weight:700;margin-top:3px;color:var(--mono)}
+.tile .tv small{font-size:12px;color:var(--dim);font-weight:400}
+.tile.alarm{border-color:var(--err)} .tile.alarm .tv{color:var(--err)}
+
+.chips{display:flex;gap:8px;flex-wrap:wrap}
+.chip{display:flex;align-items:center;gap:7px;background:var(--panel);border:1px solid var(--line);
+  border-radius:20px;padding:7px 14px;font-size:13.5px;font-weight:600}
+.chip .d{width:9px;height:9px;border-radius:50%;background:var(--idle)}
+.chip.ok .d{background:var(--run)} .chip.bad .d{background:var(--err)} .chip.on .d{background:var(--info)}
+
+.sim{margin-top:22px;border:1px dashed var(--line);border-radius:var(--radius);background:var(--panel2);padding:12px 14px}
+.sim summary{cursor:pointer;color:var(--warn);font-weight:700;font-size:13px}
+.sim .row{display:flex;gap:8px;flex-wrap:wrap;margin-top:10px}
+.sim button{background:var(--panel);color:var(--ink);border:1px solid var(--line);padding:8px 12px;font-size:13px}
+.sim .note{color:var(--dim);font-size:12px;margin-top:8px}
+</style>
+
+<div class="wrap view" id="view-control">
+  <div class="banner">
+    <div class="bannerbox bb-idle" id="mainBanner">
+      <div class="lab">Mission — G_MAIN</div><div class="big" id="mainState">—</div><div class="sub" id="mainSub"></div>
+    </div>
+    <div class="bannerbox bb-run" id="safeBanner">
+      <div class="lab">Supervision — G_SAFE</div><div class="big" id="safeState">—</div><div class="sub" id="safeSub"></div>
+    </div>
+  </div>
+
+  <div class="mpow" id="mpow">
+    <span class="mp-ic" id="mpIc">⚡</span><span id="mpTxt">MOTORS LIVE</span>
+    <span class="mp-note">read-only — from the E-stop sense pin (software cannot cut power)</span>
+  </div>
+  <div class="cmds">
+    <button class="cmd go" id="btnGo" data-cmd="go">GO</button>
+    <button class="cmd found" id="btnFound" data-cmd="found">FOUND ROBOT</button>
+    <button class="cmd cleared" id="btnCleared" data-cmd="cleared">CLEARED</button>
+    <button class="cmd estop" id="btnAbort" data-cmd="abort" title="SOFTWARE stop only: commands the motor drivers off and forces the safe state (buzzer, G_MAIN→20). It does NOT cut motor power — only the physical E-stop button does that.">■ ABORT (soft)</button>
+    <button class="cmd recharge" id="btnRecharge" title="Reset coulomb counter after charging the battery">↺ Recharged</button>
+  </div>
+
+  <div class="sec-title">Sequence charts — live step</div>
+  <div class="grid charts" id="charts"></div>
+
+  <div class="sec-title">Telemetry</div>
+  <div class="grid tiles" id="tiles"></div>
+
+  <div class="sec-title">Test flags</div>
+  <div class="chips" id="chips"></div>
+
+  <details class="sim">
+    <summary>Simulator controls (demo only — hidden when connected to the robot)</summary>
+    <div class="row">
+      <button data-sim="restart">↻ Restart mission</button>
+      <button data-sim="warn">+ Inject warning</button>
+      <button data-sim="err">⚠ Inject error</button>
+      <button data-sim="pestop">⛔ Toggle physical E-stop</button>
+      <button data-sim="pause" id="simPause">⏸ Pause</button>
+    </div>
+    <div class="note">The simulator fakes the robot so the whole HMI works with no hardware. When the page is served from the Pico and you press <b>Connect</b>, live WebSocket data replaces it automatically.</div>
+  </details>
+</div>
+
+<!-- ============ LOG VIEW ============ -->
+<style>
+.logbar{display:flex;align-items:center;gap:10px;margin-bottom:12px}
+.logbar .cnt{color:var(--dim);font-size:13px;margin-right:auto}
+.logbar button{background:var(--panel2);color:var(--ink);border:1px solid var(--line);padding:8px 14px;font-size:13px}
+.logbar button.clr{color:var(--err);border-color:var(--err)}
+table.log{width:100%;border-collapse:collapse;background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);overflow:hidden}
+table.log th{text-align:left;font-size:11.5px;text-transform:uppercase;letter-spacing:.6px;color:var(--dim);
+  padding:10px 14px;border-bottom:1px solid var(--line);background:var(--panel2)}
+table.log td{padding:9px 14px;border-bottom:1px solid var(--line);font-size:14px;vertical-align:top}
+table.log tr:last-child td{border-bottom:none}
+table.log .ts{font-family:var(--mono-f);color:var(--dim);white-space:nowrap}
+.pill{display:inline-block;padding:2px 8px;border-radius:12px;font-size:11.5px;font-weight:700}
+.pill.w{background:rgba(255,176,32,.16);color:var(--warn)}
+.empty{color:var(--dim);text-align:center;padding:34px;font-size:14px}
+</style>
+<div class="wrap view hide" id="view-log">
+  <div class="logbar">
+    <span class="cnt" id="logCount">0 warnings logged</span>
+    <button id="copyLog">Copy</button>
+    <button class="clr" id="clearLog">Clear log</button>
+  </div>
+  <table class="log">
+    <thead><tr><th style="width:170px">Time</th><th style="width:120px">Type</th><th>Message</th></tr></thead>
+    <tbody id="logBody"></tbody>
+  </table>
+</div>
+
+<!-- ============ MANUAL VIEW ============ -->
+<style>
+.mstat{display:flex;gap:10px;flex-wrap:wrap;margin-bottom:12px}
+.mstat .box{flex:1;min-width:150px;background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:10px 13px}
+.mstat .box .l{color:var(--dim);font-size:11px;text-transform:uppercase;letter-spacing:.6px}
+.mstat .box .v{font-family:var(--mono-f);font-size:20px;font-weight:700;margin-top:2px}
+.mstat .box.power{border-left:4px solid var(--run)} .mstat .box.power.cut{border-left-color:var(--err);color:var(--err)}
+.us-row{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin-bottom:12px}
+.us{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:9px;text-align:center}
+.us .k{font-weight:700;color:var(--dim);font-size:13px} .us .d{font-family:var(--mono-f);font-size:19px;font-weight:700;margin-top:2px}
+.us.obst{border-color:var(--err);background:rgba(255,77,88,.12)} .us.obst .d{color:var(--err)}
+.man-grid{display:grid;grid-template-columns:92px minmax(0,1fr) 92px;gap:12px;align-items:start}
+@media(max-width:620px){.man-grid{grid-template-columns:68px minmax(0,1fr) 68px;gap:7px}}
+.drivelbl{text-align:center;font-weight:700;font-size:11px;color:var(--dim);margin-bottom:5px;text-transform:uppercase;letter-spacing:.5px}
+.joy{height:270px;border-radius:14px;border:1px solid var(--line);background:var(--panel);display:flex;flex-direction:column;overflow:hidden;user-select:none;touch-action:none}
+.joy .half{flex:1;display:flex;align-items:center;justify-content:center;font-size:30px;color:var(--ink);cursor:pointer}
+.joy .half.fwd{border-bottom:1px solid var(--line)}
+.joy .half.active{background:var(--acc);color:#07131c}
+.joy .half.bwd.active{background:var(--warn);color:#201400}
+.driveis{text-align:center;margin-top:6px;font-family:var(--mono-f);font-size:14px;color:var(--dim)}
+.driveis b{color:var(--mono)}
+.panelcard{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:12px 14px;margin-bottom:12px}
+.panelcard h3{font-size:12px;text-transform:uppercase;letter-spacing:.7px;color:var(--dim);margin-bottom:10px}
+.ctl-row{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+.mbtn{padding:12px 16px;font-weight:700;border-radius:10px;background:var(--panel2);color:var(--ink);border:1px solid var(--line);min-width:82px;touch-action:none}
+.mbtn:active{transform:translateY(1px)} .mbtn.active{background:var(--acc);color:#07131c}
+.mbtn:disabled{opacity:.35;cursor:not-allowed}
+.ls{display:flex;align-items:center;gap:6px;font-size:12px;color:var(--dim)}
+.ls .d{width:11px;height:11px;border-radius:50%;background:var(--idle)} .ls.hit .d{background:var(--err)} .ls.hit{color:var(--err)}
+.readout{margin-left:auto;text-align:right;font-family:var(--mono-f)}
+.readout .big{font-size:17px;font-weight:700;color:var(--mono)} .readout small{color:var(--dim)}
+.opto{display:flex;align-items:center;gap:6px;font-size:12px;color:var(--dim)}
+.opto .d{width:11px;height:11px;border-radius:50%;background:var(--idle)} .opto.on .d{background:var(--info)} .opto.on{color:var(--info)}
+.cal{display:flex;gap:8px;align-items:center;margin-top:10px;flex-wrap:wrap;font-size:13px;color:var(--dim)}
+.cal input{width:78px;background:var(--panel2);border:1px solid var(--line);color:var(--ink);border-radius:6px;padding:6px 8px;font-family:var(--mono-f)}
+.cal .mbtn{padding:8px 12px;min-width:0;font-size:13px}
+.tilt-vis{height:58px;border-radius:8px;background:var(--panel2);position:relative;overflow:hidden;border:1px solid var(--line)}
+.tilt-horizon{position:absolute;left:12%;right:12%;top:50%;height:3px;margin-top:-1.5px;background:var(--acc);transform-origin:center;border-radius:2px}
+.tilt-horizon.warn{background:var(--err)}
+canvas.spark{width:100%;height:56px;display:block;margin-top:8px;background:var(--panel2);border-radius:8px;border:1px solid var(--line)}
+.manhint{color:var(--dim);font-size:12px;margin:-4px 0 12px}
+</style>
+<div class="wrap view hide" id="view-manual">
+  <div class="manhint">Direct actuator control — hold a joystick half to drive (momentary). Enabling this mode puts the robot out of the auto sequence.</div>
+  <div class="mstat">
+    <div class="box power" id="mPow"><div class="l">Motor power (E-stop sense)</div><div class="v" id="mPowV">—</div></div>
+    <div class="box"><div class="l">Battery</div><div class="v"><span id="mBatt">—</span> %</div></div>
+  </div>
+  <div class="us-row">
+    <div class="us" id="usP"><div class="k">P (port)</div><div class="d"><span id="usPv">—</span><small> cm</small></div></div>
+    <div class="us" id="usF"><div class="k">F (front)</div><div class="d"><span id="usFv">—</span><small> cm</small></div></div>
+    <div class="us" id="usS"><div class="k">S (starboard)</div><div class="d"><span id="usSv">—</span><small> cm</small></div></div>
+  </div>
+  <div class="man-grid">
+    <div><div class="drivelbl">Left drive</div>
+      <div class="joy" data-joy="L"><div class="half fwd" data-dir="1">▲</div><div class="half bwd" data-dir="-1">▼</div></div>
+      <div class="driveis">IS <b id="isL">0.00</b> A</div>
+    </div>
+    <div>
+      <div class="panelcard">
+        <h3>Spike motor</h3>
+        <div class="ctl-row">
+          <div style="display:flex;flex-direction:column;gap:8px">
+            <div class="ctl-row"><button class="mbtn" data-spike="up">▲ Up</button><span class="ls" id="lsUp"><span class="d"></span>up LS</span></div>
+            <div class="ctl-row"><button class="mbtn" data-spike="down">▼ Down</button><span class="ls" id="lsDown"><span class="d"></span>down LS</span></div>
+          </div>
+          <div class="readout"><div class="big"><span id="spkT">—</span> °C</div><small>spike IS <span id="spkIS">0.00</span> A</small></div>
+        </div>
+      </div>
+      <div class="panelcard">
+        <h3>Seed servo</h3>
+        <div class="ctl-row">
+          <button class="mbtn" data-servo="open">Open</button>
+          <button class="mbtn" data-servo="close">Close</button>
+          <span class="opto" id="opto"><span class="d"></span>opto</span>
+          <div class="readout"><div class="big"><span id="weight">—</span> g</div><small>load cell</small></div>
+        </div>
+        <div class="cal">
+          load-cell cal: <button class="mbtn" id="tare">Tare (zero)</button>
+          <input id="calG" type="number" placeholder="g" inputmode="decimal"><button class="mbtn" id="calSet">Set known</button>
+        </div>
+      </div>
+      <div class="panelcard">
+        <h3>Tilt &amp; GPS</h3>
+        <div class="ctl-row"><div class="readout" style="margin-left:0"><div class="big"><span id="tiltV">—</span>°</div><small>tilt</small></div>
+          <div class="readout"><div class="big" id="gpsV">—</div><small>GPS</small></div></div>
+        <div class="tilt-vis"><div class="tilt-horizon" id="horizon"></div></div>
+        <canvas class="spark" id="tiltSpark" width="600" height="112"></canvas>
+      </div>
+    </div>
+    <div><div class="drivelbl">Right drive</div>
+      <div class="joy" data-joy="R"><div class="half fwd" data-dir="1">▲</div><div class="half bwd" data-dir="-1">▼</div></div>
+      <div class="driveis">IS <b id="isR">0.00</b> A</div>
+    </div>
+  </div>
+</div>
+
+<!-- ============ SEMI-AUTO VIEW ============ -->
+<style>
+.semi-head{display:flex;align-items:center;gap:12px;margin-bottom:12px;color:var(--dim);font-size:13px}
+.semi-head .prog{margin-left:auto;font-family:var(--mono-f)}
+.semi-card{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:18px 20px;margin-bottom:14px;border-left:5px solid var(--acc)}
+.semi-card.trans{border-left-color:var(--warn)} .semi-card.done{border-left-color:var(--run)}
+.semi-kind{font-size:12px;text-transform:uppercase;letter-spacing:1px;font-weight:700;color:var(--acc)}
+.semi-card.trans .semi-kind{color:var(--warn)} .semi-card.done .semi-kind{color:var(--run)}
+.semi-where{font-family:var(--mono-f);color:var(--dim);font-size:13px;margin-top:2px}
+.semi-main{font-size:21px;font-weight:700;margin-top:6px}
+.semi-recept{font-family:var(--mono-f);font-size:15px;color:var(--warn);margin-top:6px}
+.semi-live{color:var(--dim);font-size:13px;margin-top:8px}
+.semi-live b{color:var(--mono);font-family:var(--mono-f)}
+.semi-acts{display:flex;gap:10px;margin-top:16px;flex-wrap:wrap}
+.semi-acts .mbtn{min-width:150px;padding:13px 18px}
+.semi-acts .go{background:var(--run);color:#07131c} .semi-acts .tr{background:var(--warn);color:#201400}
+.semi-trace{background:var(--panel);border:1px solid var(--line);border-radius:10px;max-height:260px;overflow:auto}
+.semi-trace .ln{display:flex;gap:10px;padding:7px 14px;border-bottom:1px solid var(--line);font-size:13px}
+.semi-trace .ln:last-child{border:none} .semi-trace .ln .w{font-family:var(--mono-f);color:var(--dim);white-space:nowrap}
+.semi-trace .empty{padding:20px;text-align:center;color:var(--dim)}
+</style>
+<div class="wrap view hide" id="view-semi">
+  <div class="semi-head">
+    <span>Single-step the sequence — acknowledge each <b>step</b> (action observed) and each <b>transition</b> (condition met) to advance.</span>
+    <span class="prog" id="semiProg"></span>
+  </div>
+  <div class="semi-card" id="semiCard">
+    <div class="semi-kind" id="semiKind">STEP</div>
+    <div class="semi-where" id="semiWhere"></div>
+    <div class="semi-main" id="semiMain"></div>
+    <div class="semi-recept hide" id="semiRecept"></div>
+    <div class="semi-live" id="semiLive"></div>
+    <div class="semi-acts">
+      <button class="mbtn go" id="semiAck">✓ Acknowledge</button>
+      <button class="mbtn" id="semiRestart">↻ Restart</button>
+    </div>
+  </div>
+  <div class="semi-trace" id="semiTrace"></div>
+</div>
+
+<!-- ============ ERROR MODAL ============ -->
+<style>
+.scrim{position:fixed;inset:0;background:rgba(4,8,11,.72);display:flex;align-items:center;justify-content:center;z-index:50;padding:18px}
+.modal{background:var(--panel);border:1px solid var(--err);border-top:6px solid var(--err);border-radius:14px;
+  max-width:460px;width:100%;padding:22px 24px;box-shadow:0 20px 60px rgba(0,0,0,.5)}
+.modal h2{color:var(--err);font-size:20px;display:flex;align-items:center;gap:10px}
+.modal ul{margin:14px 0 6px;padding-left:20px}
+.modal li{margin:5px 0;font-family:var(--mono-f);font-size:14px}
+.modal p{color:var(--dim);font-size:13.5px;line-height:1.5}
+.modal .acts{display:flex;gap:10px;margin-top:18px}
+.modal button{flex:1;padding:12px;font-weight:700}
+.modal .f{background:var(--info);color:#06121f} .modal .c{background:var(--warn);color:#201400}
+.modal .c:disabled{background:var(--panel2);color:var(--idle);cursor:not-allowed}
+</style>
+<div class="scrim hide" id="scrim">
+  <div class="modal" role="alertdialog" aria-modal="true">
+    <h2>⚠ ERROR — robot halted</h2>
+    <p>All sequences are force-stopped (<span class="mono">F/G_MAIN:{20}</span>, <span class="mono">F/G_INIT:{9}</span>) and the buzzer is on. Attend the robot, then acknowledge.</p>
+    <ul id="errList"></ul>
+    <div class="acts">
+      <button class="f" data-cmd="found">I'm at the robot (buzzer off)</button>
+      <button class="c" id="mClear" data-cmd="cleared" disabled>Cleared — resume</button>
+    </div>
+  </div>
+</div>
+
+<!-- ============ TOASTS ============ -->
+<style>
+.toasts{position:fixed;right:16px;bottom:16px;display:flex;flex-direction:column;gap:8px;z-index:40;max-width:320px}
+.toast{background:var(--panel);border:1px solid var(--line);border-left:4px solid var(--warn);border-radius:8px;
+  padding:10px 13px;font-size:13.5px;box-shadow:0 8px 24px rgba(0,0,0,.35);animation:tin .2s ease}
+@keyframes tin{from{opacity:0;transform:translateY(8px)}}
+.toast b{color:var(--warn)}
+</style>
+<div class="toasts" id="toasts"></div>
+
+<script>
+/* =====================================================================
+   SEEDOOMBA HMI — one self-contained file. Edit freely.
+   WHERE TO CHANGE WHAT:
+     • Colours / sizes ....... the <style> blocks (start with :root tokens in <head>)
+     • Step names ............ LAB  (just below)
+     • Telemetry tiles ....... TILES
+     • Flag chips ............ FLAGS
+     • Operator buttons ...... the .cmds HTML + the show(...) lines in render()
+     • CUSTOM MESSAGES ....... RULES   <-- your "if step X and flag Y, say Z"
+     • Fake robot (demo) ..... SIM
+     • Live robot link ....... connect() / applyStatus()  (WebSocket JSON)
+   State lives in S: S.charts.<chart>, S.vals.<val>, S.flags.<flag>.
+   Step numbers: G_MAIN 20-25, G_INIT 0-9, G_NAV 30-33, G_TILT 70-72,
+                 G_SPIKE 40-49, G_SEED 50-59, G_SAFE 100-103.
+   ===================================================================== */
+
+/* ===================== step labels (from the GRAFCET charts) ===================== */
+const LAB = {
+  main:{name:"G_MAIN",steps:{20:"Initialise",21:"Navigate to point",22:"Ground test",23:"Plant & verify",24:"Point done",25:"Go home"}},
+  init:{name:"G_INIT",steps:{0:"Battery check",1:"Reset coulomb",2:"Pouch weight",3:"IMU calibrate",4:"Spike up",5:"Move x dist",6:"Find heading",9:"Init done"}},
+  nav:{name:"G_NAV",steps:{30:"Turn to point",31:"Ramp up",32:"Ramp down",33:"At point"}},
+  tilt:{name:"G_TILT",steps:{70:"Monitor tilt",71:"Tilt alarm — stop",72:"Re-aim"}},
+  spike:{name:"G_SPIKE",steps:{40:"Spike down",41:"Temp check",42:"Spike up",43:"plantable:=1",44:"Spike up, n++",45:"Move a bit",49:"Return"}},
+  seed:{name:"G_SEED",steps:{50:"FWD offset",51:"Open gate",52:"Check weight",53:"Open gate (dry)",54:"Check weight",55:"seedFault:=1",59:"Return"}},
+  safe:{name:"G_SAFE",steps:{100:"Monitoring",101:"ERROR — stop + buzz",102:"Wait: cleared?",103:"Warning logged"}},
+};
+const CHART_ORDER = ["main","init","nav","tilt","spike","seed","safe"];
+
+/* ===================== state ===================== */
+const S = {
+  conn:"SIM", mode:"auto",                 // auto | manual | semi
+  charts:{main:20,init:0,nav:30,tilt:70,spike:40,seed:50,safe:100},
+  vals:{battV:0,pouchPct:0,tempC:0,driveIS:0,spikeIS:0,tiltDeg:0,coulomb:0,point:0,
+        battPct:100,isL:0,isR:0,weight:0,usP:200,usF:200,usS:200,gpsFix:0,gpsSats:0,spikePos:0},
+  flags:{plantable:false,seedFault:false,lastPoint:false,tiltAlarm:false,initDone:false,motorPower:true,
+         lsUp:true,lsDown:false,opto:false,servoOpen:false},
+  errors:[], warnings:[], tiltHist:[],
+};
+const activeChart = () => {
+  const m=S.charts.main;
+  if(S.charts.safe>=101) return "safe";
+  if(m===20) return "init"; if(m===21||m===25) return "nav";
+  if(m===22) return "spike"; if(m===23) return "seed"; return "main";
+};
+
+/* ============================== CUSTOM MESSAGES ==============================
+   Add your own rules here. Each rule fires ONCE when `when(S)` flips false->true.
+   It writes to the Warning Log (+ a toast). Add popup:true for a sticky banner.
+   `type` is the little label; `msg` is the text. Reference anything in S.
+   Examples below — copy a line and change the condition/text.           */
+const RULES = [
+  { id:"notPlantable",
+    when: S => S.charts.main===24 && !S.flags.plantable,
+    type:"info",  msg:"Point not plantable — moving on." },
+
+  { id:"dispenserJam",
+    when: S => S.flags.seedFault,
+    type:"fault", msg:"Dispenser jammed (seedFault) — returning home.", popup:true },
+
+  { id:"spikeHot",
+    when: S => S.vals.tempC > 35,
+    type:"temp",  msg:"Spike temperature above 35 °C." },
+
+  { id:"lastPoint",
+    when: S => S.flags.lastPoint,
+    type:"info",  msg:"Last grid point reached." },
+  /* --- add your rules here ---
+  { id:"myRule", when: S => S.charts.seed===55, type:"warn", msg:"Second dispense failed." },
+  */
+];
+const _rulePrev={};
+function evalRules(){
+  for(const r of RULES){
+    let now=false; try{ now=!!r.when(S); }catch(e){}
+    if(now && !_rulePrev[r.id]){ addWarning(r.type||"info", r.msg); if(r.popup) stickyMsg(r.type||"info", r.msg); }
+    _rulePrev[r.id]=now;
+  }
+}
+
+/* ===================== DOM build ===================== */
+const $=s=>document.querySelector(s), $$=s=>document.querySelectorAll(s);
+const show=(sel,on)=>$(sel).classList.toggle("hide",!on);   // show/hide an element
+function buildCharts(){
+  $("#charts").innerHTML = CHART_ORDER.map(k=>
+    `<div class="chart" data-k="${k}"><div class="nm">${LAB[k].name}</div>
+     <div class="st" id="st-${k}">--</div><div class="sl" id="sl-${k}"></div></div>`).join("");
+}
+const TILES=[["battV","Battery","V",1],["coulomb","Charge used","mAh",0],["pouchPct","Pouch","%",0],
+  ["tempC","Spike temp","°C",1],["driveIS","Drive IS","A",2],["spikeIS","Spike IS","A",2],
+  ["tiltDeg","Tilt","°",1],["point","Grid point","#",0]];
+function buildTiles(){
+  $("#tiles").innerHTML = TILES.map(([k,l,u])=>
+    `<div class="tile" id="tile-${k}"><div class="tl">${l}</div><div class="tv"><span id="v-${k}">--</span> <small>${u}</small></div></div>`).join("");
+}
+const FLAGS=[["plantable","plantable","ok"],["seedFault","seedFault","bad"],["lastPoint","lastPoint","on"],
+  ["tiltAlarm","tiltAlarm","bad"],["initDone","init done","ok"]];
+function buildChips(){
+  $("#chips").innerHTML = FLAGS.map(([k,l])=>`<div class="chip" id="chip-${k}"><span class="d"></span>${l}</div>`).join("");
+}
+
+/* ===================== render ===================== */
+function render(){
+  evalRules();                                 // fire any custom messages first
+  const frozen = S.charts.safe>=101, act=activeChart();
+  // charts
+  for(const k of CHART_ORDER){
+    const st=S.charts[k], lab=LAB[k].steps[st]??"";
+    $("#st-"+k).textContent=st; $("#sl-"+k).textContent=lab;
+    const el=$(`.chart[data-k="${k}"]`); el.classList.toggle("act",k===act && !(frozen&&k!=="safe"));
+    el.classList.toggle("frz", frozen && k!=="safe" && (k==="main"||k==="init"));
+  }
+  // banners
+  const mb=$("#mainBanner"); mb.className="bannerbox "+(frozen?"bb-err":S.flags.initDone?"bb-run":"bb-idle");
+  $("#mainState").textContent = frozen? "HALTED (forced to step 20)" : (LAB.main.steps[S.charts.main]||"—");
+  $("#mainSub").textContent = frozen? "" : `step ${S.charts.main}` + (S.charts.main===20&&!S.flags.initDone?" · initialising…":S.charts.main===20?" · ready — press GO":"");
+  const sb=$("#safeBanner"), sf=S.charts.safe;
+  sb.className="bannerbox "+(sf>=101?"bb-err":sf===103?"bb-warn":"bb-run");
+  $("#safeState").textContent=LAB.safe.steps[sf]; $("#safeSub").textContent=`step ${sf}`+(sf>=101?" · buzzer "+(sf===101?"ON":"off"):"");
+  // tiles
+  for(const [k,,, dp] of TILES){ const v=S.vals[k]; $("#v-"+k).textContent = (v===0&&k==="point")?"—":(typeof v==="number"?v.toFixed(dp):v); }
+  $("#tile-spikeIS").classList.toggle("alarm",S.vals.spikeIS>1.6);
+  $("#tile-driveIS").classList.toggle("alarm",S.vals.driveIS>5);
+  $("#tile-tiltDeg").classList.toggle("alarm",Math.abs(S.vals.tiltDeg)>20);
+  // chips
+  for(const [k,,cls] of FLAGS){ const c=$("#chip-"+k); c.classList.toggle(cls,!!S.flags[k]); }
+  // motor power (from E-stop sense pin) — read-only indicator
+  const live=S.flags.motorPower!==false; const mp=$("#mpow");
+  mp.classList.toggle("cut",!live);
+  $("#mpTxt").textContent = live ? "MOTORS LIVE" : "MOTOR POWER CUT — E-STOP ENGAGED";
+  $("#mpIc").textContent = live ? "⚡" : "⛔";
+  renderManual(live); renderSemi();
+  // command visibility — buttons only appear when they can be pressed
+  show("#btnGo",     S.charts.main===20 && S.flags.initDone && sf<101);
+  show("#btnFound",  sf===101);
+  show("#btnCleared",sf===102);
+  show("#btnAbort",  sf<101);
+  // error modal
+  const scrim=$("#scrim");
+  if(sf>=101){ scrim.classList.remove("hide");
+    $("#errList").innerHTML=(S.errors.length?S.errors:["(unspecified error)"]).map(e=>`<li>${e}</li>`).join("");
+    $("#mClear").disabled = sf!==102;
+  } else scrim.classList.add("hide");
+}
+
+/* ===================== MANUAL view render ===================== */
+function renderManual(live){
+  if(!$("#mPow")) return;
+  const v=S.vals,f=S.flags;
+  $("#mPow").classList.toggle("cut",!live); $("#mPowV").textContent=live?"LIVE":"CUT";
+  $("#mBatt").textContent=Math.round(v.battPct);
+  for(const k of ["P","F","S"]){ const d=v["us"+k]; $("#us"+k+"v").textContent=Math.round(d); $("#us"+k).classList.toggle("obst",d<20); }
+  $("#isL").textContent=v.isL.toFixed(2); $("#isR").textContent=v.isR.toFixed(2);
+  $("#spkT").textContent=v.tempC?v.tempC.toFixed(1):"—"; $("#spkIS").textContent=v.spikeIS.toFixed(2);
+  $("#lsUp").classList.toggle("hit",f.lsUp); $("#lsDown").classList.toggle("hit",f.lsDown);
+  const up=$("[data-spike='up']"), dn=$("[data-spike='down']");
+  up.disabled=f.lsUp||!live; dn.disabled=f.lsDown||!live;
+  $("#opto").classList.toggle("on",f.opto); $("#weight").textContent=Math.round(v.weight);
+  $("[data-servo='open']").classList.toggle("active",f.servoOpen);
+  $("[data-servo='close']").classList.toggle("active",!f.servoOpen);
+  $("#tiltV").textContent=v.tiltDeg.toFixed(1);
+  const hz=$("#horizon"); hz.style.transform=`rotate(${Math.max(-45,Math.min(45,-v.tiltDeg))}deg)`;
+  hz.classList.toggle("warn",Math.abs(v.tiltDeg)>20);
+  $("#gpsV").textContent=v.gpsFix?`FIX · ${v.gpsSats} sats`:"NO FIX";
+  drawSpark();
+}
+function drawSpark(){
+  const c=$("#tiltSpark"); if(!c) return; const ctx=c.getContext("2d");
+  const W=c.width,H=c.height,max=25; ctx.clearRect(0,0,W,H);
+  ctx.strokeStyle="rgba(140,160,180,.25)"; ctx.lineWidth=1;
+  ctx.beginPath(); ctx.moveTo(0,H/2); ctx.lineTo(W,H/2); ctx.stroke();
+  const h=S.tiltHist; if(h.length<2) return;
+  ctx.strokeStyle="#4aa3ff"; ctx.lineWidth=2; ctx.beginPath();
+  const step=W/Math.max(1,h.length-1);
+  h.forEach((t,i)=>{ const y=H/2-(Math.max(-max,Math.min(max,t))/max)*(H/2-4); i?ctx.lineTo(i*step,y):ctx.moveTo(0,y); });
+  ctx.stroke();
+}
+
+/* ===================== SEMI-AUTO step engine ===================== */
+const SEMI_SCRIPT = [
+  {chart:"main",step:20,act:"Initialise (G_INIT) complete",recept:"go",live:()=>`init_done = ${S.flags.initDone}`},
+  {chart:"nav", step:30,act:"Turn towards next point",recept:"IMU: turn ok"},
+  {chart:"nav", step:31,act:"Drive: ramp up to max",recept:"d < x m from point"},
+  {chart:"nav", step:32,act:"Drive: ramp down",recept:"GPS: at point",live:()=>`GPS: ${S.vals.gpsFix?"fix":"no fix"}`},
+  {chart:"nav", step:33,act:"At point (atPoint:=1)",recept:"1  → G_MAIN 22"},
+  {chart:"spike",step:40,act:"Spike down; enable IS monitor",recept:"LS_down",live:()=>`down LS = ${S.flags.lsDown}`},
+  {chart:"spike",step:41,act:"Temp check (log T)",recept:"t_read",live:()=>`T = ${S.vals.tempC.toFixed(1)} °C`},
+  {chart:"spike",step:42,act:"Spike up",recept:"up_LS · T in range"},
+  {chart:"spike",step:43,act:"plantable := 1",recept:"1  → G_MAIN 23",live:()=>`plantable = ${S.flags.plantable}`},
+  {chart:"seed",step:50,act:"Check weight; FWD offset dist",recept:"offset_dist_reached"},
+  {chart:"seed",step:51,act:"Open gate; opto",recept:"gate_t (400 ms)"},
+  {chart:"seed",step:52,act:"Check weight",recept:"seeds",live:()=>`weight = ${Math.round(S.vals.weight)} g`},
+  {chart:"seed",step:59,act:"Return (seedFault?)",recept:"1  → G_MAIN 24",live:()=>`seedFault = ${S.flags.seedFault}`},
+  {chart:"main",step:24,act:"Point done",recept:"¬seedFault · ¬lastPoint  → G_MAIN 21"},
+];
+let semiIdx=0, semiPhase="step";               // step -> trans -> next atom
+function applySemiToCharts(){ const a=SEMI_SCRIPT[semiIdx]; if(!a) return;
+  S.charts[a.chart]=a.step; const mm={nav:21,spike:22,seed:23}; if(mm[a.chart]) S.charts.main=mm[a.chart];
+  if(a.chart==="main") S.charts.main=a.step; }
+function semiReset(){ semiIdx=0; semiPhase="step"; S.semiTrace=[]; applySemiToCharts(); render(); }
+function semiAdvance(){
+  if(semiIdx>=SEMI_SCRIPT.length) return;
+  const a=SEMI_SCRIPT[semiIdx];
+  if(semiPhase==="step"){ semiPhase="trans"; }
+  else { (S.semiTrace=S.semiTrace||[]).push({w:`${LAB[a.chart].name} ${a.step}`,t:a.act});
+    semiIdx++; semiPhase="step"; if(semiIdx<SEMI_SCRIPT.length) applySemiToCharts(); }
+  render();
+}
+function renderSemi(){
+  if(!$("#semiCard")) return;
+  const done=semiIdx>=SEMI_SCRIPT.length, a=SEMI_SCRIPT[semiIdx], card=$("#semiCard");
+  $("#semiProg").textContent=done?"complete":`atom ${semiIdx+1} / ${SEMI_SCRIPT.length}`;
+  card.classList.toggle("trans",!done&&semiPhase==="trans"); card.classList.toggle("done",done);
+  const ack=$("#semiAck");
+  if(done){ $("#semiKind").textContent="DONE"; $("#semiWhere").textContent="";
+    $("#semiMain").textContent="Sequence walk complete — one full point. Restart to go again.";
+    $("#semiRecept").classList.add("hide"); $("#semiLive").textContent="";
+    ack.disabled=true; ack.textContent="✓ Acknowledge"; renderSemiTrace(); return; }
+  ack.disabled=false;
+  $("#semiWhere").textContent=`${LAB[a.chart].name} · step ${a.step}`;
+  if(semiPhase==="step"){ $("#semiKind").textContent="STEP — action to observe";
+    $("#semiMain").textContent=a.act; $("#semiRecept").classList.add("hide");
+    ack.textContent="✓ Step done — observed"; ack.className="mbtn go"; }
+  else { $("#semiKind").textContent="TRANSITION — receptivity";
+    $("#semiMain").textContent=`leave step ${a.step} when:`;
+    $("#semiRecept").classList.remove("hide"); $("#semiRecept").textContent=a.recept;
+    ack.textContent="✓ Condition met — fire transition"; ack.className="mbtn tr"; }
+  $("#semiLive").innerHTML=a.live?("live reading: <b>"+a.live()+"</b>"):"";
+  renderSemiTrace();
+}
+function renderSemiTrace(){ const t=S.semiTrace||[], el=$("#semiTrace");
+  el.innerHTML=t.length?[...t].reverse().map(x=>`<div class="ln"><span class="w">${x.w}</span><span>${x.t}</span></div>`).join("")
+    :`<div class="empty">No steps acknowledged yet. Each ✓ logs the step you confirmed.</div>`; }
+
+/* ===================== warning log ===================== */
+const LKEY="seedoomba_warnlog";
+function loadLog(){ try{S.warnings=JSON.parse(localStorage.getItem(LKEY))||[];}catch(e){S.warnings=[];} }
+function saveLog(){ try{localStorage.setItem(LKEY,JSON.stringify(S.warnings.slice(-500)));}catch(e){} }
+function addWarning(type,msg){
+  const ts=new Date();
+  S.warnings.push({t:ts.toISOString(),type,msg});
+  saveLog(); renderLog(); toast(type,msg);
+}
+function renderLog(){
+  const b=$("#logBody"), n=S.warnings.length;
+  $("#logCount").textContent=`${n} warning${n!==1?"s":""} logged`;
+  const badge=$("#logBadge"); badge.textContent=n; badge.classList.toggle("hide",n===0);
+  if(!n){ b.innerHTML=`<tr><td colspan="3" class="empty">No warnings. Seedoomba keeps running through warnings — they are logged here, not interrupting.</td></tr>`; return; }
+  b.innerHTML=[...S.warnings].reverse().map(w=>{
+    const d=new Date(w.t);
+    return `<tr><td class="ts">${d.toLocaleString()}</td><td><span class="pill w">${w.type}</span></td><td>${w.msg}</td></tr>`;
+  }).join("");
+}
+
+/* ===================== toasts ===================== */
+function toast(type,msg){
+  const el=document.createElement("div"); el.className="toast";
+  el.innerHTML=`<b>${type}</b> — ${msg}`; $("#toasts").appendChild(el);
+  setTimeout(()=>el.remove(),4200);
+}
+/* a toast that stays until the operator dismisses it (rules with popup:true) */
+function stickyMsg(type,msg){
+  const el=document.createElement("div"); el.className="toast";
+  el.style.borderLeftColor="var(--info)";
+  el.innerHTML=`<b>${type}</b> — ${msg} <button style="margin-left:8px;background:none;border:none;color:var(--dim);cursor:pointer;font-size:15px">✕</button>`;
+  el.querySelector("button").onclick=()=>el.remove();
+  $("#toasts").appendChild(el);
+}
+
+/* ===================== commands (to robot, or to simulator) ===================== */
+function sendCmd(cmd,extra){
+  if(S.conn==="LIVE" && ws && ws.readyState===1){ ws.send(JSON.stringify(Object.assign({cmd},extra))); return; }
+  SIM.command(cmd,extra);     // simulator handles it locally
+}
+
+/* ===================== SIMULATOR =====================
+   Fakes the robot so the HMI is fully usable with no hardware.
+   Replaced automatically by live WebSocket data on Connect. */
+const SIM = (()=>{
+  let phase="init", cur=0, tmr=0, paused=false, warnClock=0, _spikeDir=0;
+  const INIT_SEQ=[0,1,2,3,4,5,6,9];
+  /* coulomb count lives in the browser here, mimicking the Pico's non-volatile
+     memory (FRAM/flash). It PERSISTS across reload/power-cycle; only "Recharged"
+     resets it. On the real robot, G_INIT loads it from NV instead of zeroing. */
+  const CKEY="seedoomba_coulomb";
+  const loadCoulomb=()=>{ try{return +JSON.parse(localStorage.getItem(CKEY))||0;}catch(e){return 0;} };
+  const saveCoulomb=()=>{ try{localStorage.setItem(CKEY,String(Math.round(S.vals.coulomb)));}catch(e){} };
+  function reset(){
+    phase="init"; cur=0; tmr=0; warnClock=0;
+    Object.assign(S.charts,{main:20,init:0,nav:30,tilt:70,spike:40,seed:50,safe:100});
+    Object.assign(S.vals,{battV:12.9,pouchPct:82,tempC:0,driveIS:0,spikeIS:0,tiltDeg:0.4,coulomb:loadCoulomb(),point:0});
+    Object.assign(S.flags,{plantable:false,seedFault:false,lastPoint:false,tiltAlarm:false,initDone:false,motorPower:true});
+    S.errors=[];
+  }
+  const rnd=(a,b)=>a+Math.random()*(b-a);
+  function wiggle(){ // believable live telemetry (auto mission)
+    S.vals.battV=+(S.vals.battV-rnd(0,0.004)).toFixed(2);
+    S.vals.driveIS=+(S.charts.main===21||S.charts.main===25?rnd(1.5,3.4):rnd(0,.4)).toFixed(2);
+    S.vals.coulomb=Math.round(S.vals.coulomb+rnd(1,4)); saveCoulomb();
+  }
+  function ambient(){ // sensors that live in EVERY mode (manual page needs them)
+    S.vals.battPct=Math.max(0,Math.min(100,Math.round(100*(1-S.vals.coulomb/2000))));
+    S.vals.tiltDeg=+rnd(-3,4).toFixed(1);
+    for(const k of ["usP","usF","usS"]){ S.vals[k]=Math.max(6,Math.min(300,S.vals[k]+rnd(-28,28))); }
+    if(Math.random()<0.04){ const k=["usP","usF","usS"][Math.floor(Math.random()*3)]; S.vals[k]=rnd(8,18); }
+    S.vals.gpsFix=S.flags.initDone?1:0; S.vals.gpsSats=S.vals.gpsFix?Math.round(rnd(7,11)):0;
+    S.tiltHist.push(S.vals.tiltDeg); if(S.tiltHist.length>120) S.tiltHist.shift();
+  }
+  function setMode(m){ if(!m) return; S.mode=m;
+    if(m==="manual"){ phase="manual"; _spikeDir=0; S.vals.isL=S.vals.isR=0; }
+    else if(m==="semi"){ phase="semi"; semiReset(); }
+    else if(m==="auto"){ if(phase==="manual"||phase==="semi") phase=S.flags.initDone?"ready":"init"; }
+  }
+  function raiseError(list){ S.errors=list; S.charts.safe=101; render(); }
+  function command(cmd,extra){
+    extra=extra||{};
+    if(cmd==="go"){ if(S.charts.main===20&&S.flags.initDone&&S.charts.safe<101){ phase="mission"; S.charts.main=21; S.charts.nav=30; cur=0; } }
+    else if(cmd==="abort"){ if(S.charts.safe<101){ raiseError(["Software ABORT (operator) — drivers commanded off; motor power still LIVE"]); } }
+    else if(cmd==="found"){ if(S.charts.safe===101) S.charts.safe=102; }
+    else if(cmd==="cleared"){ if(S.charts.safe===102){ S.charts.safe=100; S.errors=[]; S.charts.main=20; S.flags.initDone=true; phase="ready"; } }
+    else if(cmd==="rechargedReset"){ S.vals.coulomb=0; saveCoulomb(); }   // battery recharged
+    else if(cmd==="mode"){ setMode(extra.value); }
+    else if(cmd==="drive"){ const key=extra.side==="L"?"isL":"isR"; S.vals[key]=extra.dir?+rnd(2,3.2).toFixed(2):0; }
+    else if(cmd==="spike"){ _spikeDir=extra.dir==="up"?-1:extra.dir==="down"?1:0; S.vals.spikeIS=_spikeDir?+rnd(.4,1.3).toFixed(2):0; }
+    else if(cmd==="servo"){ S.flags.servoOpen=extra.action==="open"; S.flags.opto=S.flags.servoOpen;
+        S.vals.weight=S.flags.servoOpen?+rnd(2,6).toFixed(0):+rnd(40,120).toFixed(0); }
+    else if(cmd==="tare"){ S.vals.weight=0; }
+    else if(cmd==="calibrate"){ /* span-cal stub: firmware would scale raw counts to grams */ }
+    else if(cmd==="semiAck"){ semiAdvance(); return; }
+    render();
+  }
+  function tick(){
+    if(paused) return;
+    ambient();                               // sensors live in all modes
+    // mission frozen during error
+    if(S.charts.safe>=101){ render(); return; }
+    if(phase==="manual"){                     // direct control — move spike while held
+      if(_spikeDir){ S.vals.spikePos=Math.max(0,Math.min(100,S.vals.spikePos+_spikeDir*12));
+        S.flags.lsUp=S.vals.spikePos<=0; S.flags.lsDown=S.vals.spikePos>=100;
+        if((_spikeDir<0&&S.flags.lsUp)||(_spikeDir>0&&S.flags.lsDown)){ _spikeDir=0; S.vals.spikeIS=0; } }
+      render(); return;
+    }
+    if(phase==="semi"){ render(); return; }   // ack-driven, no timed advance
+    wiggle();
+    warnClock++;
+    if(warnClock>18 && Math.random()<0.12){ warnClock=0; injectWarn(); }
+
+    if(phase==="init"){
+      S.charts.init=INIT_SEQ[cur];
+      if(S.charts.init===0)S.vals.battV=12.9;
+      if(S.charts.init===2)S.vals.pouchPct=82;
+      cur++;
+      if(cur>=INIT_SEQ.length){ S.charts.init=9; S.flags.initDone=true; phase="ready"; }
+    }
+    else if(phase==="ready"){ /* wait for GO */ }
+    else if(phase==="mission"){ mission(); }
+    else if(phase==="home"){
+      S.charts.nav=[30,31,32,33][Math.min(cur,3)]; cur++;
+      if(cur>3){ phase="done"; }
+    }
+    else if(phase==="done"){ /* parked; press Restart */ }
+    render();
+  }
+  // one logical mission micro-step per tick
+  let sub=[];
+  function mission(){
+    if(sub.length===0) buildPoint();
+    const step=sub.shift(); step();
+    if(sub.length===0 && phase==="mission"){ /* point finished inside steps */ }
+  }
+  function buildPoint(){
+    S.flags.plantable=false; S.flags.seedFault=false;
+    const willPlant = Math.random()<0.75;
+    const willJam   = Math.random()<0.12;
+    sub=[
+      ()=>{S.charts.main=21;S.charts.nav=30;},
+      ()=>{S.charts.nav=31;}, ()=>{S.charts.nav=32;}, ()=>{S.charts.nav=33;},
+      ()=>{S.charts.main=22;S.charts.spike=40;},
+      ()=>{S.charts.spike=41;S.vals.tempC=+rnd(16,40).toFixed(1);S.vals.spikeIS=+rnd(.3,1.2).toFixed(2);},
+      ()=>{S.charts.spike=42;},
+      ()=>{ if(willPlant){S.charts.spike=43;S.flags.plantable=true;} else {S.charts.spike=49;} },
+      ()=>{S.charts.spike=49;},
+      ()=>{ // branch on plantable
+        if(S.flags.plantable){S.charts.main=23;S.charts.seed=50;}
+        else {S.charts.main=24; afterPoint();}
+      },
+    ];
+    if(true){ // seed steps appended; harmlessly skipped if not plantable (main already 24)
+      sub.push(
+        ()=>{ if(S.charts.main!==23)return; S.charts.seed=51; },
+        ()=>{ if(S.charts.main!==23)return; S.charts.seed=52; },
+        ()=>{ if(S.charts.main!==23)return;
+          if(willJam){S.charts.seed=53;} else {S.charts.seed=59;S.charts.main=24;afterPoint();} },
+        ()=>{ if(S.charts.main!==23)return; S.charts.seed=54; },
+        ()=>{ if(S.charts.main!==23)return; S.charts.seed=55;S.flags.seedFault=true; },
+        ()=>{ if(S.charts.main!==23)return; S.charts.seed=59;S.charts.main=24;afterPoint(); },
+      );
+    }
+  }
+  function afterPoint(){
+    S.vals.point++; S.vals.pouchPct=Math.max(0,+(S.vals.pouchPct-rnd(4,7)).toFixed(0));
+    const last = S.vals.point>=5;
+    if(last) S.flags.lastPoint=true;
+    if(S.flags.seedFault||last){ S.charts.main=25; phase="home"; cur=0; sub=[]; }
+    else { sub=[]; } // next buildPoint on next tick
+  }
+  function injectWarn(){
+    const W=[["battLow","coulombCount·homeDist < limit — battery getting low"],
+            ["seedsLow","pouch weight < 10 % — seeds running low"],
+            ["servo I","ina226 servo current above nominal"],
+            ["opto","opto not in expected step during dispense"]];
+    const [t,m]=W[Math.floor(Math.random()*W.length)]; addWarning(t,m);
+  }
+  return {
+    reset, tick, command,
+    pause(){paused=!paused; return paused;},
+    injectWarn, injectErr:()=>{ if(S.charts.safe<101) raiseError(["tilt > 20° (demo)","drives' IS > 5 A for time (demo)"]); },
+    pestop(){ // mimic the physical E-stop button changing the E-stop sense pin
+      S.flags.motorPower=!S.flags.motorPower;
+      if(!S.flags.motorPower){ S.errors=["E-stop sense: motor power CUT (physical button)"]; S.charts.safe=101; }
+      render();
+    },
+    restart(){ reset(); render(); },
+  };
+})();
+
+/* ===================== live WebSocket (works when served from the robot) ===================== */
+let ws=null;
+function connect(){
+  const url=$("#wsUrl").value.trim(); if(!url) return;
+  try{ ws=new WebSocket(url); }catch(e){ toast("conn","WebSocket blocked here — serve the page from the Pico."); return; }
+  setConn("…connecting");
+  ws.onopen =()=>{ S.conn="LIVE"; setConn("LIVE"); $(".sim").classList.add("hide"); };
+  ws.onclose=()=>{ S.conn="SIM"; setConn("SIMULATOR"); $(".sim").classList.remove("hide"); ws=null; };
+  ws.onerror=()=>{ toast("conn","Can't reach robot (expected inside the preview). Simulator stays on."); };
+  ws.onmessage=ev=>{ try{ applyStatus(JSON.parse(ev.data)); render(); }catch(e){} };
+}
+function applyStatus(m){ // merge a status frame from the robot
+  if(m.charts)Object.assign(S.charts,m.charts);
+  if(m.vals)Object.assign(S.vals,m.vals);
+  if(m.flags)Object.assign(S.flags,m.flags);
+  if(Array.isArray(m.errors))S.errors=m.errors;
+  if(m.warning)addWarning(m.warning.type||"warning",m.warning.msg||"");
+}
+function setConn(txt){ $("#connTxt").textContent=txt; const d=$("#connDot");
+  d.className="dot "+(txt==="LIVE"?"live":"sim"); }
+
+/* ===================== wiring ===================== */
+function switchView(v){ $$(".view").forEach(e=>e.classList.add("hide")); $("#view-"+v).classList.remove("hide");
+  $$(".tab").forEach(t=>t.classList.toggle("on",t.dataset.view===v));
+  if(v==="control"||v==="manual"||v==="semi"){ const m=v==="control"?"auto":v; sendCmd("mode",{value:m}); }
+  render(); }
+/* momentary hold: start on press, stop on release/leave/cancel */
+function holdBtn(el,onStart,onStop){
+  const s=e=>{ e.preventDefault(); if(el.disabled) return; onStart(); };
+  const t=()=>onStop();
+  el.addEventListener("pointerdown",s); el.addEventListener("pointerup",t);
+  el.addEventListener("pointerleave",t); el.addEventListener("pointercancel",t);
+}
+function init(){
+  buildCharts(); buildTiles(); buildChips(); loadLog(); SIM.reset();
+  $$(".tab").forEach(t=>t.onclick=()=>switchView(t.dataset.view));
+  $$("[data-cmd]").forEach(b=>b.onclick=()=>sendCmd(b.dataset.cmd));
+  $("#btnAbort").onclick=()=>sendCmd("abort"); // ensure estop always wired
+  $("[data-sim='restart']").onclick=()=>SIM.restart();
+  $("[data-sim='warn']").onclick=()=>SIM.injectWarn();
+  $("[data-sim='err']").onclick=()=>SIM.injectErr();
+  $("[data-sim='pestop']").onclick=()=>SIM.pestop();
+  $("#simPause").onclick=e=>{ e.target.textContent=SIM.pause()?"▶ Resume":"⏸ Pause"; };
+  $("#connBtn").onclick=connect;
+  // Recharged: two-click confirm so it can't be hit by accident
+  let rcArm=false,rcT=null;
+  $("#btnRecharge").onclick=()=>{
+    const b=$("#btnRecharge");
+    if(!rcArm){ rcArm=true; b.classList.add("arm"); b.textContent="↺ Confirm reset?";
+      rcT=setTimeout(()=>{rcArm=false;b.classList.remove("arm");b.textContent="↺ Recharged";},3000); return; }
+    clearTimeout(rcT); rcArm=false; b.classList.remove("arm"); b.textContent="↺ Recharged";
+    sendCmd("rechargedReset");
+    addWarning("battery","Coulomb counter reset — operator confirmed recharge."); render();
+  };
+  // --- MANUAL: drive joysticks (momentary) ---
+  $$(".joy").forEach(j=>{ const side=j.dataset.joy;
+    j.querySelectorAll(".half").forEach(h=>{ const dir=+h.dataset.dir;
+      holdBtn(h, ()=>{ h.classList.add("active"); sendCmd("drive",{side,dir}); },
+                 ()=>{ h.classList.remove("active"); sendCmd("drive",{side,dir:0}); });
+    });
+  });
+  // --- MANUAL: spike up/down (momentary, blocked by limit switch) ---
+  $$("[data-spike]").forEach(b=>{ const dir=b.dataset.spike;
+    holdBtn(b, ()=>{ b.classList.add("active"); sendCmd("spike",{dir}); },
+               ()=>{ b.classList.remove("active"); sendCmd("spike",{dir:"stop"}); });
+  });
+  // --- MANUAL: servo + load-cell cal ---
+  $$("[data-servo]").forEach(b=> b.onclick=()=>sendCmd("servo",{action:b.dataset.servo}) );
+  $("#tare").onclick=()=>{ sendCmd("tare"); toast("cal","Load cell tared (zeroed)"); };
+  $("#calSet").onclick=()=>{ const g=parseFloat($("#calG").value); if(g>0){ sendCmd("calibrate",{grams:g}); toast("cal",`Span set at ${g} g`); } };
+  // --- SEMI-AUTO ---
+  $("#semiAck").onclick=()=>sendCmd("semiAck");
+  $("#semiRestart").onclick=()=>semiReset();
+  $("#clearLog").onclick=()=>{ S.warnings=[]; saveLog(); renderLog(); };
+  $("#copyLog").onclick=()=>{ const t=S.warnings.map(w=>`${new Date(w.t).toLocaleString()}\t${w.type}\t${w.msg}`).join("\n");
+    navigator.clipboard?.writeText(t).then(()=>toast("log","Copied to clipboard")).catch(()=>{}); };
+  renderLog(); render();
+  setInterval(()=>{ if(S.conn==="SIM") SIM.tick(); },650);
+  setInterval(()=>{ $("#clock").textContent=new Date().toLocaleTimeString(); },1000);
+  $("#clock").textContent=new Date().toLocaleTimeString();
+}
+init();
+</script>
+</body>
+</html>

@@ -73,7 +73,7 @@ target_link_libraries(main
         actuators
         mission
         app
-        pico_cyw43_arch_none
+        pico_cyw43_arch_lwip_sys_freertos   # Wi-Fi + lwIP sockets for the HMI (was pico_cyw43_arch_none)
         )
 
 pico_add_extra_outputs(main)
@@ -86,7 +86,7 @@ if(SENSOR_SOURCES)
     target_sources(sensors INTERFACE ${SENSOR_SOURCES})
 endif()
 target_include_directories(sensors INTERFACE ${CMAKE_CURRENT_LIST_DIR}/src/sensors)
-target_link_libraries(sensors INTERFACE pico_stdlib hardware_i2c hardware_pio hardware_clocks FreeRTOS-Kernel pico_cyw43_arch_none )
+target_link_libraries(sensors INTERFACE pico_stdlib hardware_i2c hardware_pio hardware_clocks FreeRTOS-Kernel)
 target_compile_definitions(sensors INTERFACE PICO_MAX_SHARED_IRQ_HANDLERS=12)
 
 # PIO programs: src/sensors/foo.pio -> generated foo.pio.h, usable by every sensor driver
@@ -113,14 +113,24 @@ endif()
 target_include_directories(mission INTERFACE ${CMAKE_CURRENT_LIST_DIR}/src/mission)
 target_link_libraries(mission INTERFACE pico_stdlib sensors actuators FreeRTOS-Kernel)
 
-# ---- Apps: telemetry and logger ----
+# ---- Apps: HMI web server (Wi-Fi AP + page + WebSocket) and logger (main only) ----
 file(GLOB APP_SOURCES CONFIGURE_DEPENDS ${CMAKE_CURRENT_LIST_DIR}/src/app/*.c)
+# web/seedoomba_hmi.html -> hmi_page.c (C array in flash). Editing the page re-runs
+# CMake on the next build, which writes hmi_page.c again.
+set(HMI_HTML   ${CMAKE_CURRENT_LIST_DIR}/web/seedoomba_hmi.html)
+set(HMI_PAGE_C ${CMAKE_CURRENT_BINARY_DIR}/hmi_page.c)
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${HMI_HTML})
+file(READ ${HMI_HTML} HMI_HEX HEX)
+string(LENGTH "${HMI_HEX}" HMI_LEN)
+math(EXPR HMI_LEN "${HMI_LEN} / 2")
+string(REGEX REPLACE "([0-9a-f][0-9a-f])" "0x\\1," HMI_HEX "${HMI_HEX}")
+file(WRITE ${HMI_PAGE_C}.tmp "const unsigned char hmi_page[] = {${HMI_HEX}};\nconst unsigned int hmi_page_len = ${HMI_LEN};\n")
+configure_file(${HMI_PAGE_C}.tmp ${HMI_PAGE_C} COPYONLY)   # rewritten only if the page changed
 add_library(app INTERFACE)
-if(APP_SOURCES)
-    target_sources(app INTERFACE ${APP_SOURCES})
-endif()
+target_sources(app INTERFACE ${APP_SOURCES} ${HMI_PAGE_C})
 target_include_directories(app INTERFACE ${CMAKE_CURRENT_LIST_DIR}/src/app)
-target_link_libraries(app INTERFACE pico_stdlib FreeRTOS-Kernel)
+target_link_libraries(app INTERFACE pico_stdlib sensors actuators FreeRTOS-Kernel
+        pico_cyw43_arch_lwip_sys_freertos)   # lwipopts.h is in conf/
 
 # ---- One test firmware per tests/test_*.c ----
 file(GLOB TEST_SOURCES CONFIGURE_DEPENDS ${CMAKE_CURRENT_LIST_DIR}/tests/test_*.c)
@@ -135,9 +145,14 @@ foreach(src ${TEST_SOURCES})
         actuators
         sensors
         mission
-        app
         FreeRTOS-Kernel-Heap4
     )
+    if(name STREQUAL "test_hmi")   # Wi-Fi HMI test: the HMI app + lwIP, no motor task
+        target_link_libraries(${name} app pico_cyw43_arch_lwip_sys_freertos)
+        target_compile_definitions(${name} PRIVATE HMI_ABORT_STOPS_MOTORS=0 HMI_DEBUG=1 HMI_WAIT_USB_MS=10000)
+    else()
+        target_link_libraries(${name} pico_cyw43_arch_none)   # LED only
+    endif()
     pico_enable_stdio_uart(${name} 0)
     pico_enable_stdio_usb(${name} 1)
     pico_add_extra_outputs(${name})
