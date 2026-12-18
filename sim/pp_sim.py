@@ -76,6 +76,9 @@ class Params:
     front_block: float = 0.50
     front_clear: float = 0.70
     side_block: float = 0.30
+    side_keepout: float = 0.35       # PP_SIDE_KEEPOUT_MM: no steering towards a side closer than this (0 = off)
+    side_hold: float = 0.30          # PP_SIDE_HOLD_M: ... until this far past the last close reading
+    side_push: float = 1.0           # PP_SIDE_PUSH_CURV: while that close, steer away at least this (1/m)
     wait_s: float = 2.0
     turn_extra_rad: float = 0.35     # AVOID_EXTRA_RAD (~20 deg)
     max_turn_rad: float = 3.14       # AVOID_MAX_TURN_RAD
@@ -227,6 +230,7 @@ class Nav:
         self.av = "NONE"
         self.detours = 0                              # av_tries
         self.blocked = False                          # nav_blocked
+        self.hold_p = self.hold_s = None              # side_*_hold: where last seen close
         self.step = 30
         self.step_t0 = ms(t)
         self.max_off = 0.0
@@ -267,6 +271,30 @@ class Nav:
         L2 = dx * dx + dy * dy
         k = 2.0 * y_r / L2 if L2 > 1e-4 else 0.0
         k = max(-P.k_max, min(P.k_max, k))
+        # steering rule: never steer towards a side that has something close,
+        # until the robot is side_hold past the last close reading
+        keep = int(round(P.side_keepout * 1000))
+        if self.dist_s is not None and self.dist_s < keep:
+            self.hold_s = (x, y)
+        elif self.hold_s is not None and math.hypot(x - self.hold_s[0], y - self.hold_s[1]) > P.side_hold:
+            self.hold_s = None
+        if self.dist_p is not None and self.dist_p < keep:
+            self.hold_p = (x, y)
+        elif self.hold_p is not None and math.hypot(x - self.hold_p[0], y - self.hold_p[1]) > P.side_hold:
+            self.hold_p = None
+        s_close = self.dist_s is not None and self.dist_s < keep
+        p_close = self.dist_p is not None and self.dist_p < keep
+        if s_close and p_close:
+            k = 0.0                    # both sides close: straight
+        else:
+            if s_close:
+                k = max(k, P.side_push)          # starboard close: veer left
+            elif self.hold_s is not None and k < 0.0:
+                k = 0.0                          # just passed it: no right turn yet
+            if p_close:
+                k = min(k, -P.side_push)         # port close: veer right
+            elif self.hold_p is not None and k > 0.0:
+                k = 0.0
         port = v * (1.0 - k * P.track_width * 0.5)
         stbd = v * (1.0 + k * P.track_width * 0.5)
         m = max(abs(port), abs(stbd))
@@ -616,6 +644,10 @@ def scenarios():
             desc="obstacle with a wall on its starboard side (PFS 0 1 1 -> turn P)",
             start=(0, 0, E), waypoints=[(6, 0)],
             obstacles=[Circle(2.6, 0.0, 0.25), Wall(1.6, -0.45, 3.4, -0.45)]),
+        "fence": dict(
+            desc="post, then a fence beside the line on the detour side (steering rule)",
+            start=(0, 0, E), waypoints=[(7, 0)],
+            obstacles=[Circle(2.5, 0.0, 0.2), Wall(3.0, 0.45, 5.0, 0.45)]),
         "wall": dict(
             desc="wall across the leg (expect give up)",
             start=(0, 0, E), waypoints=[(6, 0)],

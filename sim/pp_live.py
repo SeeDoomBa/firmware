@@ -74,12 +74,13 @@ SLIDERS = [
     ("front_clear", "front clear >", 0.25, 1.50, 0.01, "{:.2f} m"),
     ("side_block", "side blocked <", 0.10, 0.80, 0.01, "{:.2f} m"),
     ("side_mount_deg", "side sensor angle", 20, 90, 1, "{:.0f} deg"),
+    ("side_keepout", "side keep-out (0=off)", 0.0, 0.8, 0.01, "{:.2f} m"),
+    ("side_push", "side push-away", 0.0, 3.0, 0.1, "{:.1f} /m"),
     ("us_cone_deg", "sensor half-cone", 5, 30, 1, "{:.0f} deg"),
     ("wait_s", "wait before detour", 0.0, 6.0, 0.1, "{:.1f} s"),
     ("turn_extra_rad", "extra turn", 0.0, 1.0, 0.01, "{:.2f} rad"),
     ("clear_dist", "clear distance", 0.1, 1.5, 0.05, "{:.2f} m"),
     ("pose_wander", "pose error RMS", 0.0, 0.5, 0.01, "{:.2f} m"),
-    ("us_dropout", "ping dropout", 0.0, 0.5, 0.01, "{:.0%}"),
 ]
 
 TOOLS = {1: "post", 2: "wall", 3: "person", 4: "waypoint"}
@@ -533,7 +534,7 @@ class Live:
             self.text(e[:58], (x, y), INK, self.fs); y += 15
         y = max(y, 400) + 6
         self.text("legs", (x, y), MUTED, self.fs); y += 16
-        for i, L in list(enumerate(s.legs))[-4:]:
+        for i, L in list(enumerate(s.legs))[-3:]:
             col = GREEN if L.outcome == "reached" else RED
             self.text(f"{i + 1}: {L.outcome} err {L.end_err * 100:.0f} cm  xt {L.max_xtrack * 100:.0f} cm"
                       f"  det {L.detours}  {L.duration:.0f} s", (x, y), col, self.fs); y += 15
