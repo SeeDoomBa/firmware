@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """
+remeber to install pygame-ce
 Seedoomba live simulator - interactive, real time, on top of pp_sim.py.
 
     py -m pip install pygame-ce        (or: pip install pygame-ce)
