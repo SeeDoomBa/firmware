@@ -8,6 +8,7 @@
 
 #include "FreeRTOS.h"
 #include "task.h"
+#include "semphr.h"
 
 #define REG_CONVERSION  0x00
 #define REG_CONFIG      0x01
@@ -19,7 +20,19 @@
 #define CFG_COMP_OFF    0x0003u
 
 #define LOCK_TIMEOUT    pdMS_TO_TICKS(5)
+/* Another task's read holds the device ~2-4 ms (2 ms wait + polls). */
+#define DEV_LOCK_TIMEOUT pdMS_TO_TICKS(10)
 #define POLL_TRIES      5
+
+static SemaphoreHandle_t s_dev_lock;
+
+bool ads1115_init(void)
+{
+    if (s_dev_lock == NULL) {
+        s_dev_lock = xSemaphoreCreateMutex();
+    }
+    return s_dev_lock != NULL;
+}
 
 static const float k_fsr_v[] = { 6.144f, 4.096f, 2.048f, 1.024f, 0.512f, 0.256f };
 
@@ -49,7 +62,7 @@ static bool read_reg(uint8_t addr, uint8_t reg, uint16_t *value)
     return ok;
 }
 
-bool ads1115_read_single(uint8_t addr, uint8_t channel, ads1115_fsr_t fsr, int16_t *raw)
+static bool read_single_unlocked(uint8_t addr, uint8_t channel, ads1115_fsr_t fsr, int16_t *raw)
 {
     uint16_t cfg = CFG_OS_START | CFG_MUX_SINGLE | ((uint16_t)(channel & 0x03u) << 12) |
                    ((uint16_t)fsr << 9) | CFG_MODE_SINGLE | CFG_DR_860SPS | CFG_COMP_OFF;
@@ -86,4 +99,17 @@ bool ads1115_read_single(uint8_t addr, uint8_t channel, ads1115_fsr_t fsr, int16
 float ads1115_raw_to_volts(int16_t raw, ads1115_fsr_t fsr)
 {
     return ((float)raw / 32768.0f) * k_fsr_v[fsr];
+}
+
+bool ads1115_read_single(uint8_t addr, uint8_t channel, ads1115_fsr_t fsr, int16_t *raw)
+{
+    if (s_dev_lock == NULL) {
+        return read_single_unlocked(addr, channel, fsr, raw);
+    }
+    if (xSemaphoreTake(s_dev_lock, DEV_LOCK_TIMEOUT) != pdTRUE) {
+        return false;
+    }
+    bool ok = read_single_unlocked(addr, channel, fsr, raw);
+    xSemaphoreGive(s_dev_lock);
+    return ok;
 }

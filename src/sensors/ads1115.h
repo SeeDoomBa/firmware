@@ -7,7 +7,13 @@
  * use the bus in between.
  *
  * Inputs on the board: AIN1 = ADS_A1 (port motor IS), AIN2 = ADS_A2
- * (starboard motor IS). Only one task (motor) should start conversions.
+ * (starboard motor IS), AIN3 = ADS_A3 (spike NTC TH801, sheet 8).
+ *
+ * Several tasks may read (motor: AIN1/AIN2, spike: AIN3). After
+ * ads1115_init() a device lock is held over each whole read (config write ->
+ * conversion -> result), so one task cannot change the MUX in the middle of
+ * another task's conversion. The I2C bus lock is still taken per transfer,
+ * so the IMU and the INA chips keep using the bus during a conversion.
  */
 #ifndef ADS1115_H
 #define ADS1115_H
@@ -26,8 +32,13 @@ typedef enum {
     ADS1115_FSR_0V256 = 5,
 } ads1115_fsr_t;
 
+/* Create the device lock. Idempotent; call before the scheduler starts
+ * (motor_start() and spike_start() both may). Without it reads run unlocked
+ * (old behaviour: only safe with one reading task). */
+bool ads1115_init(void);
+
 /* Start one conversion on AIN<channel> (0..3), wait for it, read it.
- * false on I2C error, bus-lock timeout or conversion timeout. */
+ * false on I2C error, device- or bus-lock timeout or conversion timeout. */
 bool ads1115_read_single(uint8_t addr, uint8_t channel, ads1115_fsr_t fsr, int16_t *raw);
 
 /* Raw count -> volts for that full-scale range. */
