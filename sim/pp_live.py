@@ -428,7 +428,7 @@ class Live:
         thr = {"F": P.front_block, "P": P.side_block, "S": P.side_block}
         for n, u in s.us.items():
             a = s.yaw + u.side * math.radians(P.side_mount_deg)
-            px, py = s.x + P.body_r * math.cos(a), s.y + P.body_r * math.sin(a)
+            px, py = ps.sensor_xy(P, s.x, s.y, s.yaw, u.side)
             v = u.filtered
             blocked = v is not None and v < thr[n]
             r = min(P.us_max, v) if v is not None else 1.2

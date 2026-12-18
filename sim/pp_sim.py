@@ -72,6 +72,9 @@ class Params:
     us_noise: float = 0.005          # 1-sigma range noise (m)
     us_dropout: float = 0.02         # probability a ping gets no echo
     side_mount_deg: float = 85.0     # P/S sensor angle from forward (measured: ~5 deg forward of 90)
+    side_fwd: float = 0.17           # P/S sensor position, robot frame: forward of centre (m)
+    side_lat: float = 0.10           # ... and out to the side (m). Front corners (2026-12-18);
+                                     # mid-body (old default) = 0.017 / 0.199
     # avoidance
     front_block: float = 0.50
     front_clear: float = 0.70
@@ -94,6 +97,16 @@ class Params:
 def ms(t):
     """seconds -> integer ms (FreeRTOS ticks, 1 ms)"""
     return int(round(t * 1000))
+
+
+def sensor_xy(P, x, y, yaw, side):
+    """World position of an ultrasonic (side 0 front, +1 port, -1 starboard)."""
+    if side == 0:
+        fwd, lat = P.body_r, 0.0
+    else:
+        fwd, lat = P.side_fwd, side * P.side_lat
+    c, s = math.cos(yaw), math.sin(yaw)
+    return x + fwd * c - lat * s, y + fwd * s + lat * c
 
 
 def wrap(a):
@@ -170,7 +183,7 @@ class Ultrasonic:
     def ping(self, pose, obstacles, t, P, rng):
         x, y, yaw = pose
         a = yaw + self.side * math.radians(P.side_mount_deg)
-        sx, sy = x + P.body_r * math.cos(a), y + P.body_r * math.sin(a)
+        sx, sy = sensor_xy(P, x, y, yaw, self.side)
         cone = math.radians(P.us_cone_deg)
         best = math.inf
         n = 9
@@ -701,9 +714,9 @@ def robot_patches(ax, x, y, yaw, P, us_vals=None):
     arts += ax.plot([x, x + P.body_r * math.cos(yaw)], [y, y + P.body_r * math.sin(yaw)],
                     color="#1565c0", lw=2)
     side = math.radians(P.side_mount_deg)
-    for i, m in enumerate((0.0, side, -side)):
+    for i, (m, sd) in enumerate(((0.0, 0), (side, 1), (-side, -1))):
         a = yaw + m
-        sx, sy = x + P.body_r * math.cos(a), y + P.body_r * math.sin(a)
+        sx, sy = sensor_xy(P, x, y, yaw, sd)
         r = P.us_max if us_vals is None or us_vals[i] is None else us_vals[i]
         r = min(r, 1.5)
         c = "#c62828" if us_vals and us_vals[i] is not None and (
