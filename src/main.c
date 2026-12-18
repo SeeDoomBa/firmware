@@ -10,7 +10,7 @@
  *
  * Priorities (higher = more urgent):
  *   core 1: motor 6, imu 5, fusion 4, safe 4 (seedoomba_start),
- *           ultrasonic 3, gps 2, battery 2, mission 2
+ *           ultrasonic 3, opto 3, gps 2, battery 2, mission 2
  *   core 0: hmi 1 (+ lwIP tcpip_thread and the CYW43 worker)
  *
  * The hmi task is the only one allowed to use the CYW43 (Wi-Fi) chip, so
@@ -31,6 +31,7 @@
 #include "hmi_server.h"
 #include "imu.h"
 #include "motor.h"
+#include "opto.h"
 #include "seedoomba_mission.h"
 #include "ultrasonic.h"
 
@@ -38,6 +39,7 @@
 #define PRIO_IMU (tskIDLE_PRIORITY + 5)
 #define PRIO_FUSION (tskIDLE_PRIORITY + 4)
 #define PRIO_ULTRASONIC (tskIDLE_PRIORITY + 3)
+#define PRIO_OPTO (tskIDLE_PRIORITY + 3)
 #define PRIO_BATTERY (tskIDLE_PRIORITY + 2)
 #define PRIO_HMI (tskIDLE_PRIORITY + 1)
 /* gps uses GPS_TASK_PRIORITY from gps.h (tskIDLE_PRIORITY + 2) */
@@ -74,6 +76,8 @@ int main(void) {
   fusion_start(PRIO_FUSION); /* keep the robot still for the first 2 s */
 
   ultrasonic_start(PRIO_ULTRASONIC);
+  if (!opto_start(PRIO_OPTO)) /* seed counter under the gate */
+    start_failed("opto");
   if (!battery_start(PRIO_BATTERY))
     start_failed("battery");
 

@@ -20,7 +20,9 @@
 #include "battery.h"
 #include "fusion.h"
 #include "gps.h"
+#include "hardware/gpio.h"
 #include "motor.h"
+#include "opto.h"
 #include "task.h"
 #include "ultrasonic.h"
 #include <math.h>
@@ -62,6 +64,18 @@
 #define GPS_LOST_MS 10000   /* GPS unfixed this long (after G_INIT)       */
 #define DRIVE_I_MAX_A 5.0f  /* drives' IS > 5 A for time                  */
 #define I_TIME_MS 1000      /* "for time"                  TODO: value    */
+
+/* ---- e-stop sense (Power sheet): +12V_mot after the e-stop relay K101
+ * -> R103 33k / R104 10k + C102 100 nF -> GP11. High (~2.8-3.1 V) = motor
+ * power on; low = e-stop pressed or relay not reset. The relay cuts the
+ * motors in hardware; this only stops the mission. GP11 must stay a plain
+ * input: it is PWM slice 5 B, next to the servo on GP10 (5 A). */
+#define ESTOP_SENSE_PIN 11
+
+/* ---- buzzer on GP26 (10k pull-down: silent while the pin is not driven).
+ * Plain on/off output: GP26 is PWM slice 5 A, the same PWM output as the
+ * servo on GP10, so it can't make a PWM tone - needs an active buzzer. */
+#define BUZZER_PIN 26
 
 /* ---- driving (motor velocity mode, m/s per track) ------------------- */
 #define TRACK_WIDTH_M 0.30f /* TODO: measure, track centre to centre     */
@@ -147,6 +161,7 @@ static chart_t g_safe = {"G_SAFE", 100, true, 0};
 
 /* values passed between charts */
 static bool init_done, plantable, seed_fault, last_point;
+static uint32_t seed_count; /* opto: seeds seen during the last gate opening */
 static int n;
 static volatile bool home_set; /* G_INIT 6 recorded home_x / home_y */
 
@@ -655,7 +670,8 @@ static run_t seed_tick(void) {
 
   case 51:
     if (entered(&g_seed)) {
-      /* 51: open gate; opto */
+      /* 51: open gate (TODO: servo, load cell module); opto */
+      opto_window_open();
     }
     if (time_in_step_ms(&g_seed) >= GATE_T_MS)
       go(&g_seed, 52); /* gate_t */
@@ -663,15 +679,19 @@ static run_t seed_tick(void) {
 
   case 52:
     if (entered(&g_seed)) {
-      /* 52: check weight */
+      /* 52: check weight (TODO: load cell module) */
+      seed_count = opto_window_close();
     }
-    bool seeds = false; /* TODO T52a / T52f: seeds */
+    /* T52a / T52f: seeds. From the opto until the load cell is merged; then
+     * combine with the weight change. */
+    bool seeds = seed_count > 0;
     go(&g_seed, seeds ? 59 : 53);
     break;
 
   case 53:
     if (entered(&g_seed)) {
       /* 53: open gate; opto (no seeds dispensed) */
+      opto_window_open();
     }
     if (time_in_step_ms(&g_seed) >= GATE_T_MS)
       go(&g_seed, 54); /* gate_t */
@@ -679,9 +699,10 @@ static run_t seed_tick(void) {
 
   case 54:
     if (entered(&g_seed)) {
-      /* 54: check weight */
+      /* 54: check weight (TODO: load cell module) */
+      seed_count = opto_window_close();
     }
-    bool seeds2 = false; /* TODO T54b / T54f: seeds */
+    bool seeds2 = seed_count > 0; /* T54b / T54f: seeds (opto, see 52) */
     go(&g_seed, seeds2 ? 59 : 55);
     break;
 
@@ -890,18 +911,24 @@ static void mission_task(void *arg) {
 /* ======================================================================= */
 /* ---- G_SAFE monitor list (the parts the existing modules can measure) */
 #define W_BATT_LOW 1u
+#define W_OPTO 2u /* "opto not in correct steps": stray seeds or beam stuck */
 static uint32_t warn_now, warn_sent; /* active / already sent in 103 */
+static uint32_t opto_stray_seen;     /* stray count already handled */
+static bool opto_stray_pending;      /* new stray seeds, not sent yet */
 
 static bool over_for(uint32_t *ms, bool over, uint32_t limit_ms) {
   *ms = over ? *ms + TICK_MS : 0;
   return *ms >= limit_ms;
 }
 
-/* Errors. TODO: estop sense (no pin), spike IS and both LS (spike module),
- * buzzer (no pin). */
+/* Errors. TODO: spike IS and both LS (spike module). */
 static bool check_errors(void) {
   static uint32_t main_ms, drive_ms, gps_ms;
   bool err = false;
+  if (!gpio_get(ESTOP_SENSE_PIN)) {
+    printf("ERROR estop sense: motor power off\n");
+    err = true;
+  }
   if (event(EV_HMI_ABORT)) {
     printf("ERROR HMI abort\n");
     err = true;
@@ -937,8 +964,8 @@ static bool check_errors(void) {
 }
 
 /* Warnings: battLow = energy left < energy to drive home + reserve.
- * TODO: seedsLow / pouchEmpty (load cell module). Returns the event bits
- * G_MAIN 24 reads. */
+ * opto = stray seeds or stuck beam. TODO: seedsLow / pouchEmpty (load cell).
+ * Returns the event bits G_MAIN 24 reads. */
 static EventBits_t read_warnings(void) {
   uint32_t w = 0;
   battery_status_t b;
@@ -949,6 +976,15 @@ static EventBits_t read_warnings(void) {
     if (b.energy_wh < (double)(BATT_RESERVE_WH + BATT_WH_PER_M * home_m))
       w |= W_BATT_LOW;
   }
+  /* opto: seeds outside a gate opening, or the beam blocked > OPTO_STUCK_MS */
+  opto_status_t o;
+  opto_get_latest(&o);
+  if (o.stray != opto_stray_seen) {
+    opto_stray_seen = o.stray;
+    opto_stray_pending = true;
+  }
+  if (opto_stray_pending || o.stuck)
+    w |= W_OPTO;
   warn_now = w;
   warn_sent &= w; /* a warning that cleared can be sent again later */
   return (w & W_BATT_LOW) ? EV_BATT_LOW : 0;
@@ -981,7 +1017,8 @@ static void safe_tick(void) {
   }
   case 101: {
     if (entered(&g_safe)) {
-      /* 101: F/G_INIT:{9}; buzz on (TODO: no buzzer pin); F/G_MAIN:{20} */
+      /* 101: F/G_INIT:{9}; buzz on; F/G_MAIN:{20} */
+      gpio_put(BUZZER_PIN, 1);
       event(EV_FOUND); /* forget an old press */
       xEventGroupSetBits(ev, EV_ABORT);
     }
@@ -993,6 +1030,7 @@ static void safe_tick(void) {
   case 102: {
     if (entered(&g_safe)) {
       /* 102: F/G_INIT:{9}; buzz off; F/G_MAIN:{20} */
+      gpio_put(BUZZER_PIN, 0);
       event(EV_CLEARED); /* forget an old press */
     }
     bool cleared = event(EV_CLEARED); /* T102: HMI "cleared" */
@@ -1008,6 +1046,10 @@ static void safe_tick(void) {
       uint32_t w = warn_now & ~warn_sent;
       if (w & W_BATT_LOW)
         printf("WARNING battLow\n");
+      if (w & W_OPTO) {
+        printf("WARNING opto not in correct steps\n");
+        opto_stray_pending = false;
+      }
       warn_sent |= w;
     }
     go(&g_safe, 100); /* 1 */
@@ -1015,8 +1057,11 @@ static void safe_tick(void) {
   }
 }
 
+static void estop_irq_setup(void);
+
 static void safe_task(void *arg) {
   (void)arg;
+  estop_irq_setup(); /* from this task, so the interrupt runs on core 1 */
   for (;;) {
     ulTaskNotifyTake(pdTRUE,
                      pdMS_TO_TICKS(TICK_MS)); /* 20 ms, or now on e-stop */
@@ -1032,6 +1077,22 @@ void estop_isr(void) {
   BaseType_t woken = pdFALSE;
   vTaskNotifyGiveFromISR(safe_handle, &woken);
   portYIELD_FROM_ISR(woken);
+}
+
+/* GPIO interrupt on GP11 falling (motor power lost): wake G_SAFE now
+ * instead of at the next 20 ms tick. */
+static void estop_gpio_irq(void) {
+  uint32_t e = gpio_get_irq_event_mask(ESTOP_SENSE_PIN);
+  if (!(e & GPIO_IRQ_EDGE_FALL))
+    return;
+  gpio_acknowledge_irq(ESTOP_SENSE_PIN, e);
+  estop_isr();
+}
+
+static void estop_irq_setup(void) {
+  gpio_add_raw_irq_handler_masked(1u << ESTOP_SENSE_PIN, estop_gpio_irq);
+  gpio_set_irq_enabled(ESTOP_SENSE_PIN, GPIO_IRQ_EDGE_FALL, true);
+  irq_set_enabled(IO_IRQ_BANK0, true);
 }
 
 void spike_ls_isr(bool down) {
@@ -1069,6 +1130,12 @@ void hmi_mission_command(const char *cmd, const char *json, size_t len) {
 #define CORE_CONTROL ((UBaseType_t)1u << 1)
 
 void seedoomba_start(void) {
+  gpio_init(ESTOP_SENSE_PIN); /* input; the divider sets the level */
+  gpio_set_dir(ESTOP_SENSE_PIN, GPIO_IN);
+  gpio_disable_pulls(ESTOP_SENSE_PIN);
+  gpio_init(BUZZER_PIN); /* output, off */
+  gpio_set_dir(BUZZER_PIN, GPIO_OUT);
+  gpio_put(BUZZER_PIN, 0);
   ev = xEventGroupCreate();
   xTaskCreateAffinitySet(safe_task, "safe", 1024, NULL, 4, CORE_CONTROL,
                          &safe_handle);
@@ -1076,7 +1143,7 @@ void seedoomba_start(void) {
                          NULL);
 
   const char *drivers[] = {"motor", "imu", "ultrasonic", "gps", "fusion",
-                           "battery"};
+                           "battery", "opto"};
   for (unsigned i = 0; i < sizeof drivers / sizeof drivers[0]; i++) {
     TaskHandle_t h = xTaskGetHandle(drivers[i]);
     if (h)
