@@ -17,12 +17,15 @@
 #include "seedoomba_mission.h"
 #include "FreeRTOS.h"
 #include "event_groups.h"
+#include "battery.h"
 #include "fusion.h"
+#include "gps.h"
 #include "motor.h"
 #include "task.h"
 #include "ultrasonic.h"
 #include <math.h>
 #include <stdio.h>
+#include <string.h>
 
 #define TICK_MS 20
 #define GATE_T_MS 400
@@ -46,6 +49,19 @@
 #define TILT_RATE_MAX 0.35f    /* T70: tilt rate alarm, rad/s (20 deg/s)*/
 #define TILT_RATE_OK 0.09f     /* T71: calm below this, rad/s (5 deg/s) */
 #define TILT_SETTLE_MS 1000    /* T71: calm this long                   */
+
+/* ---- battery (INA226) ------------------------------------------------ */
+#define BATT_MIN_V 12.8f       /* T0: U > 12.8 V                          */
+#define BATT_WH_PER_M 0.03f    /* battLow: energy per m home  TODO: measure */
+#define BATT_RESERVE_WH 2.56f  /* battLow: keep 10 % of 25.6 Wh           */
+#define MAIN_I_MAX_A 8.0f      /* error "main I alert"        TODO: value */
+#define MAIN_I_TIME_MS 500     /* ... for this long                       */
+
+/* ---- G_SAFE error limits (monitor list) ------------------------------ */
+#define TILT_MAX_RAD 0.349f /* tilt > 20 deg                              */
+#define GPS_LOST_MS 10000   /* GPS unfixed this long (after G_INIT)       */
+#define DRIVE_I_MAX_A 5.0f  /* drives' IS > 5 A for time                  */
+#define I_TIME_MS 1000      /* "for time"                  TODO: value    */
 
 /* ---- driving (motor velocity mode, m/s per track) ------------------- */
 #define TRACK_WIDTH_M 0.30f /* TODO: measure, track centre to centre     */
@@ -77,7 +93,10 @@
 #define EV_LS_DOWN (1u << 0)       /* set by spike_ls_isr(true)        */
 #define EV_LS_UP (1u << 1)         /* set by spike_ls_isr(false)       */
 #define EV_SPIKE_IS_HIGH (1u << 2) /* set by the spike IS monitor      */
-#define EV_GO (1u << 3)            /* set by the start input           */
+#define EV_GO (1u << 3)            /* HMI "go"                         */
+#define EV_FOUND (1u << 4)         /* HMI "found" (T101)               */
+#define EV_CLEARED (1u << 5)       /* HMI "cleared" (T102)             */
+#define EV_HMI_ABORT (1u << 6)     /* HMI ABORT button -> G_SAFE error */
 #define EV_BATT_LOW (1u << 8)      /* set by G_SAFE                    */
 #define EV_POUCH_EMPTY (1u << 9)   /* set by G_SAFE                    */
 #define EV_ABORT (1u << 20)        /* set by G_SAFE while an error is active */
@@ -129,6 +148,7 @@ static chart_t g_safe = {"G_SAFE", 100, true, 0};
 /* values passed between charts */
 static bool init_done, plantable, seed_fault, last_point;
 static int n;
+static volatile bool home_set; /* G_INIT 6 recorded home_x / home_y */
 
 static void drive_stop(void); /* G_NAV helpers, used by G_TILT too */
 
@@ -223,6 +243,7 @@ typedef enum { AV_NONE, AV_WAIT, AV_BACK, AV_TURN, AV_CLEAR } avoid_t;
 static avoid_t av;
 static int av_tries;     /* detours on this leg */
 static bool nav_blocked; /* leg given up: G_MAIN skips the point */
+static bool nav_waypoint; /* this leg goes to a seeding point (S33: lastPoint) */
 
 /* Target of the current G_NAV run, fusion x/y frame (m), and where the leg
  * started (pure pursuit follows the straight line start -> target). */
@@ -250,6 +271,7 @@ static void nav_start(float x, float y, float at_m, float near_m) {
   av = AV_NONE;
   av_tries = 0;
   nav_blocked = false;
+  nav_waypoint = false; /* G_MAIN 21 sets it after nav_start() */
   go(&g_nav, 30);
   go(&g_tilt, 70);
 }
@@ -523,9 +545,11 @@ static run_t nav_tick(void) {
     break;
 
   case 33:
+    if (entered(&g_nav) && nav_waypoint)
+      last_point = (point_idx >= N_POINTS); /* S33: at last point? */
     drive_stop();
     /* S33: atPoint:=1 (or nav_blocked: gave up on this leg) (lastPoint is set
-     * by G_MAIN 21 when it takes the point; G_NAV is also used for the short
+     * here, on waypoint legs only; G_NAV is also used for home and the short
      * moves in G_SPIKE / G_SEED) */
     return DONE;
   }
@@ -685,16 +709,22 @@ static run_t init_tick(void) {
     if (entered(&g_init)) {
       /* 0: battery voltage check */
     }
-    bool batt_ok = false; /* TODO T0: U > 12.8 V */
+    battery_status_t b;
+    battery_get_latest(&b);
+    bool batt_ok = b.sensor_ok && b.bus_v > BATT_MIN_V; /* T0: U > 12.8 V */
     if (batt_ok)
       go(&g_init, 1);
     break;
   }
   case 1: {
     if (entered(&g_init)) {
-      /* 1: coulombCount=0 */
+      /* 1: coulombCount: the battery task loaded it from flash at start-up.
+       * Not reset here (that would lose the stored value); the HMI's
+       * "rechargedReset" calls battery_set_full() after charging. */
     }
-    bool batt_reset = false; /* TODO T1: batt_reset */
+    battery_status_t b;
+    battery_get_latest(&b);
+    bool batt_reset = b.sensor_ok; /* T1: coulomb count running */
     if (batt_reset)
       go(&g_init, 2);
     break;
@@ -738,6 +768,7 @@ static run_t init_tick(void) {
     if (heading_found) {
       home_x = fs.x_m;
       home_y = fs.y_m;
+      home_set = true;
       go(&g_init, 9);
     }
     break;
@@ -771,6 +802,7 @@ static void main_tick(void) {
     if (entered(&g_main)) {
       event(EV_GO);
       /* 20: initialise (G_INIT) */
+      battery_save_now(); /* keep the charge count if switched off here */
     }
     if (!init_done) {
       if (init_tick() == DONE)
@@ -792,8 +824,9 @@ static void main_tick(void) {
         go(&g_main, 25);
         break;
       }
-      last_point = (point_idx >= N_POINTS);
+      /* lastPoint is set by G_NAV S33, as in the chart */
       nav_start(x, y, NAV_AT_POINT_M, NAV_NEAR_M);
+      nav_waypoint = true;
     }
     if (nav_tick() == DONE) {
       if (nav_blocked) { /* obstacle on the way / on the point: skip it */
@@ -855,9 +888,75 @@ static void mission_task(void *arg) {
 /* ======================================================================= */
 /* G_SAFE                                                                  */
 /* ======================================================================= */
+/* ---- G_SAFE monitor list (the parts the existing modules can measure) */
+#define W_BATT_LOW 1u
+static uint32_t warn_now, warn_sent; /* active / already sent in 103 */
+
+static bool over_for(uint32_t *ms, bool over, uint32_t limit_ms) {
+  *ms = over ? *ms + TICK_MS : 0;
+  return *ms >= limit_ms;
+}
+
+/* Errors. TODO: estop sense (no pin), spike IS and both LS (spike module),
+ * buzzer (no pin). */
+static bool check_errors(void) {
+  static uint32_t main_ms, drive_ms, gps_ms;
+  bool err = false;
+  if (event(EV_HMI_ABORT)) {
+    printf("ERROR HMI abort\n");
+    err = true;
+  }
+  battery_status_t b;
+  battery_get_latest(&b);
+  if (over_for(&main_ms, b.sensor_ok && b.current_a > MAIN_I_MAX_A,
+               MAIN_I_TIME_MS)) {
+    printf("ERROR main I alert\n");
+    err = true;
+  }
+  fusion_state_t f;
+  if (fusion_get_latest(&f, 0) && f.status >= NAV_ATTITUDE &&
+      (fabsf(f.roll_rad) > TILT_MAX_RAD || fabsf(f.pitch_rad) > TILT_MAX_RAD)) {
+    printf("ERROR tilt > 20 deg\n");
+    err = true;
+  }
+  gps_fix_t g;
+  bool fix = gps_get_latest(&g) && g.valid;
+  if (over_for(&gps_ms, home_set && !fix, GPS_LOST_MS)) {
+    printf("ERROR GPS unfixed\n");
+    err = true;
+  }
+  motor_status_t m;
+  bool drive_hi = motor_get_latest(&m) &&
+                  (m.m[MOTOR_PORT].i_motor_filt_a > DRIVE_I_MAX_A ||
+                   m.m[MOTOR_STBD].i_motor_filt_a > DRIVE_I_MAX_A);
+  if (over_for(&drive_ms, drive_hi, I_TIME_MS)) {
+    printf("ERROR drives' IS > 5 A\n");
+    err = true;
+  }
+  return err;
+}
+
+/* Warnings: battLow = energy left < energy to drive home + reserve.
+ * TODO: seedsLow / pouchEmpty (load cell module). Returns the event bits
+ * G_MAIN 24 reads. */
+static EventBits_t read_warnings(void) {
+  uint32_t w = 0;
+  battery_status_t b;
+  battery_get_latest(&b);
+  fusion_state_t f;
+  if (b.sensor_ok && home_set && fusion_get_latest(&f, 0)) {
+    float home_m = hypotf(f.x_m - home_x, f.y_m - home_y);
+    if (b.energy_wh < (double)(BATT_RESERVE_WH + BATT_WH_PER_M * home_m))
+      w |= W_BATT_LOW;
+  }
+  warn_now = w;
+  warn_sent &= w; /* a warning that cleared can be sent again later */
+  return (w & W_BATT_LOW) ? EV_BATT_LOW : 0;
+}
+
 static void safe_tick(void) {
   /* warnings for G_MAIN step 24, updated every tick */
-  EventBits_t warnings = 0; /* TODO: EV_BATT_LOW | EV_POUCH_EMPTY */
+  EventBits_t warnings = read_warnings();
   xEventGroupClearBits(ev, EV_BATT_LOW | EV_POUCH_EMPTY);
   xEventGroupSetBits(ev, warnings);
 
@@ -872,8 +971,8 @@ static void safe_tick(void) {
        *             pouch weight < 10 % = seedsLow, < 2 % = pouchEmpty,
        *             ina226 servo I > norm, opto not in correct steps */
     }
-    bool error = false;       /* TODO T100a: error */
-    bool new_warning = false; /* TODO T100f: warning */
+    bool error = check_errors(); /* T100a: error (monitor list) */
+    bool new_warning = (warn_now & ~warn_sent) != 0; /* T100f: warning */
     if (error)
       go(&g_safe, 101);
     else if (new_warning)
@@ -882,10 +981,11 @@ static void safe_tick(void) {
   }
   case 101: {
     if (entered(&g_safe)) {
-      /* 101: F/G_INIT:{9}; buzz on; F/G_MAIN:{20} */
+      /* 101: F/G_INIT:{9}; buzz on (TODO: no buzzer pin); F/G_MAIN:{20} */
+      event(EV_FOUND); /* forget an old press */
       xEventGroupSetBits(ev, EV_ABORT);
     }
-    bool found = false; /* TODO T101: found SeeDoomBa */
+    bool found = event(EV_FOUND); /* T101: HMI "found" */
     if (found)
       go(&g_safe, 102);
     break;
@@ -893,8 +993,9 @@ static void safe_tick(void) {
   case 102: {
     if (entered(&g_safe)) {
       /* 102: F/G_INIT:{9}; buzz off; F/G_MAIN:{20} */
+      event(EV_CLEARED); /* forget an old press */
     }
-    bool cleared = false; /* TODO T102: cleared */
+    bool cleared = event(EV_CLEARED); /* T102: HMI "cleared" */
     if (cleared) {
       xEventGroupClearBits(ev, EV_ABORT);
       go(&g_safe, 100);
@@ -904,6 +1005,10 @@ static void safe_tick(void) {
   case 103:
     if (entered(&g_safe)) {
       /* 103: send warning text at log time */
+      uint32_t w = warn_now & ~warn_sent;
+      if (w & W_BATT_LOW)
+        printf("WARNING battLow\n");
+      warn_sent |= w;
     }
     go(&g_safe, 100); /* 1 */
     break;
@@ -937,6 +1042,29 @@ void spike_ls_isr(bool down) {
   portYIELD_FROM_ISR(woken);
 }
 
+/* ---- HMI commands ------------------------------------------------------
+ * Overrides the weak default in hmi_server.c. Runs in the hmi task on
+ * core 0, so it only sets event bits / calls thread-safe module APIs. */
+void hmi_mission_command(const char *cmd, const char *json, size_t len);
+void hmi_mission_command(const char *cmd, const char *json, size_t len) {
+  (void)json;
+  (void)len;
+  if (!ev)
+    return; /* seedoomba_start() not called yet */
+  if (strcmp(cmd, "go") == 0)
+    xEventGroupSetBits(ev, EV_GO);
+  else if (strcmp(cmd, "found") == 0)
+    xEventGroupSetBits(ev, EV_FOUND);
+  else if (strcmp(cmd, "cleared") == 0)
+    xEventGroupSetBits(ev, EV_CLEARED);
+  else if (strcmp(cmd, "abort") == 0)
+    xEventGroupSetBits(ev, EV_HMI_ABORT); /* hmi already stopped the motors */
+  else if (strcmp(cmd, "rechargedReset") == 0)
+    battery_set_full();
+  else
+    printf("mission: HMI '%s' not handled\n", cmd);
+}
+
 /* ---- start ------------------------------------------------------------- */
 #define CORE_CONTROL ((UBaseType_t)1u << 1)
 
@@ -947,7 +1075,8 @@ void seedoomba_start(void) {
   xTaskCreateAffinitySet(mission_task, "mission", 2048, NULL, 2, CORE_CONTROL,
                          NULL);
 
-  const char *drivers[] = {"motor", "imu", "ultrasonic", "gps", "fusion"};
+  const char *drivers[] = {"motor", "imu", "ultrasonic", "gps", "fusion",
+                           "battery"};
   for (unsigned i = 0; i < sizeof drivers / sizeof drivers[0]; i++) {
     TaskHandle_t h = xTaskGetHandle(drivers[i]);
     if (h)

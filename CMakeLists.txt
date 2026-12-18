@@ -75,6 +75,8 @@ target_link_libraries(main
         app
         pico_cyw43_arch_lwip_sys_freertos   # Wi-Fi + lwIP sockets for the HMI (was pico_cyw43_arch_none)
         )
+# CYW43 worker on core 0 with the hmi task, away from the control tasks on core 1
+target_compile_definitions(main PRIVATE ASYNC_CONTEXT_DEFAULT_FREERTOS_TASK_CORE_AFFINITY=1)
 
 pico_add_extra_outputs(main)
 
@@ -86,7 +88,9 @@ if(SENSOR_SOURCES)
     target_sources(sensors INTERFACE ${SENSOR_SOURCES})
 endif()
 target_include_directories(sensors INTERFACE ${CMAKE_CURRENT_LIST_DIR}/src/sensors)
-target_link_libraries(sensors INTERFACE pico_stdlib hardware_i2c hardware_pio hardware_clocks FreeRTOS-Kernel)
+target_link_libraries(sensors INTERFACE pico_stdlib hardware_i2c hardware_pio hardware_clocks
+        hardware_flash pico_flash   # battery_log.c: charge count kept in flash
+        FreeRTOS-Kernel)
 target_compile_definitions(sensors INTERFACE PICO_MAX_SHARED_IRQ_HANDLERS=12)
 
 # PIO programs: src/sensors/foo.pio -> generated foo.pio.h, usable by every sensor driver
@@ -102,7 +106,9 @@ if(ACTUATOR_SOURCES)
     target_sources(actuators INTERFACE ${ACTUATOR_SOURCES})
 endif()
 target_include_directories(actuators INTERFACE ${CMAKE_CURRENT_LIST_DIR}/src/actuators)
-target_link_libraries(actuators INTERFACE pico_stdlib hardware_pwm hardware_adc hardware_clocks FreeRTOS-Kernel)
+target_link_libraries(actuators INTERFACE pico_stdlib hardware_pwm hardware_adc hardware_clocks hardware_i2c
+        sensors   # motor/spike/loadcell use ads1115, i2c_bus, encoder
+        FreeRTOS-Kernel)
 
 # ---- Mission: GRAFCET charts ----
 file(GLOB MISSION_SOURCES CONFIGURE_DEPENDS ${CMAKE_CURRENT_LIST_DIR}/src/mission/*.c)
@@ -144,14 +150,16 @@ foreach(src ${TEST_SOURCES})
     target_link_libraries(${name}
         actuators
         sensors
-        mission
         FreeRTOS-Kernel-Heap4
     )
     if(name STREQUAL "test_hmi")   # Wi-Fi HMI test: the HMI app + lwIP, no motor task
+        # No mission: test_hmi defines its own hmi_mission_command(), and the
+        # mission's would clash with it (multiple definition).
         target_link_libraries(${name} app pico_cyw43_arch_lwip_sys_freertos)
-        target_compile_definitions(${name} PRIVATE HMI_ABORT_STOPS_MOTORS=0 HMI_DEBUG=1 HMI_WAIT_USB_MS=10000)
+        target_compile_definitions(${name} PRIVATE HMI_ABORT_STOPS_MOTORS=0 HMI_DEBUG=1 HMI_WAIT_USB_MS=10000
+            ASYNC_CONTEXT_DEFAULT_FREERTOS_TASK_CORE_AFFINITY=1)
     else()
-        target_link_libraries(${name} pico_cyw43_arch_none)   # LED only
+        target_link_libraries(${name} mission pico_cyw43_arch_none)   # LED only
     endif()
     pico_enable_stdio_uart(${name} 0)
     pico_enable_stdio_usb(${name} 1)
