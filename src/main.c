@@ -10,14 +10,16 @@
  *
  * Priorities (higher = more urgent):
  *   core 1: motor 6, imu 5, fusion 4, safe 4 (seedoomba_start),
- *           ultrasonic 3, opto 3, gps 2, battery 2, mission 2
+ *           ultrasonic 3, opto 3, spike 3, loadcell 3, gps 2, battery 2,
+ *           mission 2
  *   core 0: hmi 1 (+ lwIP tcpip_thread and the CYW43 worker)
  *
  * The hmi task is the only one allowed to use the CYW43 (Wi-Fi) chip, so
  * there is no LED blink task any more.
  *
- * Spike and load cell: add spike_start() / loadcell_start() here once those
- * modules are merged (see claude/spike-module.md, claude/loadcell-module.md).
+ * ADS1115 users: motor (AIN1/2), loadcell (AIN0), spike (AIN3 NTC).
+ * ads1115_init() creates the device lock they share; it must run before the
+ * scheduler (spike_start / loadcell_start also call it).
  */
 #include "FreeRTOS.h"
 #include "pico/stdlib.h"
@@ -25,14 +27,17 @@
 #include <stdbool.h>
 #include <stdio.h>
 
+#include "ads1115.h"
 #include "battery.h"
 #include "fusion.h"
 #include "gps.h"
 #include "hmi_server.h"
 #include "imu.h"
+#include "loadcell.h"
 #include "motor.h"
 #include "opto.h"
 #include "seedoomba_mission.h"
+#include "spike.h"
 #include "ultrasonic.h"
 
 #define PRIO_MOTOR (tskIDLE_PRIORITY + 6)
@@ -40,6 +45,8 @@
 #define PRIO_FUSION (tskIDLE_PRIORITY + 4)
 #define PRIO_ULTRASONIC (tskIDLE_PRIORITY + 3)
 #define PRIO_OPTO (tskIDLE_PRIORITY + 3)
+#define PRIO_SPIKE (tskIDLE_PRIORITY + 3)
+#define PRIO_LOADCELL (tskIDLE_PRIORITY + 3)
 #define PRIO_BATTERY (tskIDLE_PRIORITY + 2)
 #define PRIO_HMI (tskIDLE_PRIORITY + 1)
 /* gps uses GPS_TASK_PRIORITY from gps.h (tskIDLE_PRIORITY + 2) */
@@ -65,6 +72,8 @@ static void start_failed(const char *what) {
 
 int main(void) {
   stdio_init_all();
+  if (!ads1115_init()) /* device lock: motor, loadcell, spike share the ADS */
+    start_failed("ads1115");
 
   imu_start(PRIO_IMU);
   if (!gps_start())
@@ -78,6 +87,10 @@ int main(void) {
   ultrasonic_start(PRIO_ULTRASONIC);
   if (!opto_start(PRIO_OPTO)) /* seed counter under the gate */
     start_failed("opto");
+  if (!spike_start(PRIO_SPIKE)) /* spike motor, INA219, limit switches, NTC */
+    start_failed("spike");
+  if (!loadcell_start(PRIO_LOADCELL)) /* load cell + seed servo (GP10) */
+    start_failed("loadcell");
   if (!battery_start(PRIO_BATTERY))
     start_failed("battery");
 

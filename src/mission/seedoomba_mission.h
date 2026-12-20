@@ -7,8 +7,7 @@
 /* Call after the driver tasks exist, before vTaskStartScheduler(). */
 void seedoomba_start(void);
 
-/* GPIO interrupt handlers (enable them from a core-1 task). */
+/* E-stop interrupt handler (GP11 falling; set up by the safe task). */
 void estop_isr(void);
-void spike_ls_isr(bool down);
 
 #endif

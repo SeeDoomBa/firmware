@@ -76,6 +76,15 @@ __attribute__((weak)) void hmi_mission_command(const char *cmd,
   printf("hmi: command '%s' not handled yet\n", cmd);
 }
 
+/* Mission status frames; test_hmi has no mission, so nothing by default. */
+__attribute__((weak)) size_t hmi_mission_status(int part, char *buf,
+                                                size_t cap) {
+  (void)part;
+  (void)buf;
+  (void)cap;
+  return 0;
+}
+
 static void on_cmd(const char *json, size_t len, void *ctx) {
   (void)ctx;
   char cmd[24], key[4];
@@ -200,8 +209,8 @@ static void hmi_task(void *arg) {
 
   const uint32_t period_ms = 1000u / HMI_IMU_HZ;
   uint32_t next = hmi_now_ms() + period_ms;
-  char json[320];
-  int stas = 0, sta_div = 0;
+  static char json[512]; // = the largest frame hmi_srv_broadcast() sends
+  int stas = 0, sta_div = 0, status_div = 0;
   for (;;) {
     uint32_t now = hmi_now_ms();
     int32_t wait = (int32_t)(next - now);
@@ -216,6 +225,20 @@ static void hmi_task(void *arg) {
         size_t l = hmi_fmt_imu(json, sizeof json, &m);
         if (l)
           hmi_srv_broadcast(&s_srv, json, l);
+      }
+      // Mission status (charts, values, flags, errors, warnings). Only while
+      // a browser is connected: the mission treats the calls as "HMI link
+      // alive" and stops manual driving when they stop.
+      if (++status_div >= HMI_IMU_HZ / HMI_STATUS_HZ) {
+        status_div = 0;
+        if (hmi_srv_ws_count(&s_srv) > 0) {
+          for (int part = 0; part < 8; part++) {
+            size_t l = hmi_mission_status(part, json, sizeof json);
+            if (!l)
+              break;
+            hmi_srv_broadcast(&s_srv, json, l);
+          }
+        }
       }
       // Joined devices, once a second. NEVER inside taskENTER_CRITICAL: this
       // takes a mutex and talks to the Wi-Fi chip (interrupts must be on).

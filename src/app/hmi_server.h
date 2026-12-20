@@ -4,8 +4,10 @@
 // so radio and network work never delays the robot tasks on core 1.
 //   Wi-Fi AP  : SSID HMI_AP_SSID, WPA2 password HMI_AP_PASSWORD, robot at 192.168.4.1
 //   Browser   : http://192.168.4.1/  (page connects itself to ws://192.168.4.1/ws)
-//   Streams   : fusion + GPS at HMI_IMU_HZ as {"imu":[...21 F-line fields...]}
-//   Accepts   : {"cmd":"imu","key":"r|n|N|E"}, {"cmd":"abort"}, {"cmd":"rechargedReset"};
+//   Streams   : fusion + GPS at HMI_IMU_HZ as {"imu":[...21 F-line fields...]},
+//               and the mission status (charts, vals, flags, errors, warnings)
+//               at HMI_STATUS_HZ from hmi_mission_status().
+//   Accepts   : {"cmd":"imu","key":"r|n|N|E"}, {"cmd":"abort"};
 //               anything else goes to hmi_mission_command() (weak, prints only).
 //
 // This task is the ONLY one that may call cyw43_arch_* (arch is not thread safe):
@@ -41,6 +43,9 @@
 #ifndef HMI_IMU_HZ
 #define HMI_IMU_HZ 20                     // same rate as test_fusion's F lines
 #endif
+#ifndef HMI_STATUS_HZ
+#define HMI_STATUS_HZ 5                   // mission status frames (divides HMI_IMU_HZ)
+#endif
 #ifndef HMI_CORE_MASK
 #define HMI_CORE_MASK ((UBaseType_t)1u << 0)   // core 0 (1 = core 0, 2 = core 1)
 #endif
@@ -64,9 +69,16 @@ typedef struct {
 void hmi_get_status(hmi_status_t *out);
 
 // Commands the HMI sends that this file doesn't handle itself (go, found,
-// cleared, mode, drive, spike, servo, tare, calibrate, semiAck). Default:
-// printed and ignored. Define it in the mission to act on them.
+// cleared, rechargedReset, mode, drive, spike, servo, tare, calibrate,
+// semiAck). Default: printed and ignored. The mission defines it.
 // Runs in the hmi task on core 0: only set flags / event bits from here.
 void hmi_mission_command(const char *cmd, const char *json, size_t len);
+
+// Status for the page, HMI_STATUS_HZ times a second while a browser is
+// connected. Called with part = 0, 1, 2 ... until it returns 0; each call
+// writes one JSON frame (at most 512 bytes, the WebSocket send limit) and
+// returns its length. Default: nothing. The mission defines it.
+// Runs in the hmi task on core 0.
+size_t hmi_mission_status(int part, char *buf, size_t cap);
 
 #endif

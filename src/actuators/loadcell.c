@@ -400,12 +400,13 @@ void loadcell_servo_manual(uint16_t us)
     unlock();
 }
 
+/* Waits for the mutex (the task holds it only to copy the status): with a
+ * timeout the caller's struct would be left as uninitialised stack data. */
 void loadcell_get_latest(loadcell_status_t *out)
 {
-    if (lock()) {
-        *out = s_pub;
-        unlock();
-    }
+    xSemaphoreTake(s_mutex, portMAX_DELAY);
+    *out = s_pub;
+    unlock();
 }
 
 bool loadcell_get_stroke(loadcell_stroke_t *out, TickType_t wait)
