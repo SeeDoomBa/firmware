@@ -223,12 +223,25 @@ static void menu_task(void *arg) {
   }
 }
 
+/* Heartbeat on the Pico 2 W LED (it sits on the CYW43 Wi-Fi chip, so the
+ * chip must be initialised first). A FreeRTOS task must never return:
+ * returning ends in the kernel's task-exit trap with interrupts off, which
+ * also stops USB serial. */
 void led_task(void *params) {
+  (void)params;
   if (cyw43_arch_init()) {
     printf("Wi-Fi chip init failed\n");
     vTaskDelete(NULL);
+    return;
+  }
+  bool on = false;
+  for (;;) {
+    on = !on;
+    cyw43_arch_gpio_put(CYW43_WL_GPIO_LED_PIN, on);
+    vTaskDelay(pdMS_TO_TICKS(500));
   }
 }
+
 int main(void) {
   stdio_init_all();
   if (!motor_start(tskIDLE_PRIORITY + 3)) {
