@@ -6,7 +6,8 @@
 //   Browser   : http://192.168.4.1/  (page connects itself to ws://192.168.4.1/ws)
 //   Streams   : fusion + GPS at HMI_IMU_HZ as {"imu":[...21 F-line fields...]},
 //               and the mission status (charts, vals, flags, errors, warnings)
-//               at HMI_STATUS_HZ from hmi_mission_status().
+//               at HMI_STATUS_HZ from hmi_mission_status(), and printf
+//               output as {"log":"..."} (hmi_log.h).
 //   Accepts   : {"cmd":"imu","key":"r|n|N|E"}, {"cmd":"abort"};
 //               anything else goes to hmi_mission_command() (weak, prints only).
 //
@@ -45,6 +46,9 @@
 #endif
 #ifndef HMI_STATUS_HZ
 #define HMI_STATUS_HZ 5                   // mission status frames (divides HMI_IMU_HZ)
+#endif
+#ifndef HMI_LOG_FRAMES_PER_TICK
+#define HMI_LOG_FRAMES_PER_TICK 4         // printf frames per 50 ms (~40 kB/s at most)
 #endif
 #ifndef HMI_CORE_MASK
 #define HMI_CORE_MASK ((UBaseType_t)1u << 0)   // core 0 (1 = core 0, 2 = core 1)

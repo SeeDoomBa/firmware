@@ -10,6 +10,7 @@
 #include "dhcpserver.h"
 #include "fusion.h"
 #include "gps.h"
+#include "hmi_log.h"
 #include "hmi_ws.h"
 #include "motor.h"
 
@@ -240,6 +241,16 @@ static void hmi_task(void *arg) {
           }
         }
       }
+      // printf output for the page's Serial tab. Text leaves the buffer only
+      // once a frame went out; a full browser buffer keeps it for next time.
+      if (hmi_srv_ws_count(&s_srv) > 0) {
+        for (int k = 0; k < HMI_LOG_FRAMES_PER_TICK; k++) {
+          size_t taken, l = hmi_log_frame(json, sizeof json, &taken);
+          if (!l || hmi_srv_broadcast(&s_srv, json, l) == 0)
+            break;
+          hmi_log_commit(taken);
+        }
+      }
       // Joined devices, once a second. NEVER inside taskENTER_CRITICAL: this
       // takes a mutex and talks to the Wi-Fi chip (interrupts must be on).
       if (++sta_div >= HMI_IMU_HZ) {
@@ -262,6 +273,7 @@ static void hmi_task(void *arg) {
 }
 
 void hmi_start(UBaseType_t priority) {
+  hmi_log_init(); // printf copies for the page start now (boot messages too)
   BaseType_t ok;
 #if defined(configUSE_CORE_AFFINITY) && configUSE_CORE_AFFINITY &&             \
     (configNUMBER_OF_CORES > 1)
