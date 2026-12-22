@@ -16,8 +16,8 @@
  */
 #include "seedoomba_mission.h"
 #include "FreeRTOS.h"
-#include "event_groups.h"
 #include "battery.h"
+#include "event_groups.h"
 #include "fusion.h"
 #include "gps.h"
 #include "hardware/gpio.h"
@@ -34,8 +34,9 @@
 #include <string.h>
 
 #define TICK_MS 20
-#define GATE_MAX_MS 8000 /* T51/T53 gate_t: one servo stroke + weighing takes
-                            ~2-5 s; give up waiting after this */
+#define GATE_MAX_MS                                                            \
+  8000 /* T51/T53 gate_t: one servo stroke + weighing takes                    \
+          ~2-5 s; give up waiting after this */
 
 /* ---- navigation settings (pose from the fusion task) ----------------- */
 #define START_YAW_RAD                                                          \
@@ -60,35 +61,41 @@
 /* ---- spike (spike module: DRV8871 + INA219, limit switches, NTC) ---- */
 #define SPIKE_DOWN_DUTY 0.6f /* E40 spike down (+ = down)        TODO: tune */
 #define SPIKE_UP_DUTY 0.8f   /* 4 / 42 / 44 spike up              TODO: tune */
-#define SPIKE_IS_HIGH_A 0.9f /* TE40h "IS high" = ground too hard. Below the
-                                module's 1.1 A stall guard     TODO: tune */
-#define SPIKE_IS_ERR_A 1.6f  /* G_SAFE: spike's IS > 1.6 A for time. Above the
-                                motor's 1.2 A stall current and the module's
-                                1.1 A stall guard: only a short gets here */
+#define SPIKE_IS_HIGH_A                                                        \
+  0.9f /* TE40h "IS high" = ground too hard. Below the                         \
+          module's 1.1 A stall guard     TODO: tune */
+#define SPIKE_IS_ERR_A                                                         \
+  1.6f /* G_SAFE: spike's IS > 1.6 A for time. Above the                       \
+          motor's 1.2 A stall current and the module's                         \
+          1.1 A stall guard: only a short gets here */
 #define SPIKE_INA_MISSING_MS 3000 /* G_SAFE: INA219 not found this long */
-#define T_SETTLE_MS 5000     /* T41 t_read: NTC settles in the soil  TODO */
-#define SOIL_T_MIN_C 5.0f    /* T42a: T in range                     TODO */
+#define T_SETTLE_MS 5000  /* T41 t_read: NTC settles in the soil  TODO */
+#define SOIL_T_MIN_C 5.0f /* T42a: T in range                     TODO */
 #define SOIL_T_MAX_C 35.0f
 
 /* ---- seeds (loadcell module: load cell + dispenser servo, and the opto) */
-#define POUCH_MIN_G 100.0f    /* T2 "weight > 0.5 kg": the TAL221 is a 500 g
-                                 cell and carries the hopper too, so 0.5 kg
-                                 of seeds can't be weighed. Minimum seed load
-                                 to start a run.               TODO: set */
-#define HOPPER_EMPTY_G 0.0f   /* weight above LOADCELL_CAL_ZERO_V with the
-                                 hopper empty. 0 when that zero was taken with
-                                 the empty hopper on (HMI Manual tab: Tare,
-                                 known weight, Set known).     TODO: measure */
-#define SEEDS_LOW_FRAC 0.10f  /* warning seedsLow: < 10 % of the G_INIT 2 weight */
+#define POUCH_MIN_G                                                            \
+  100.0f /* T2 "weight > 0.5 kg": the TAL221 is a 500 g                        \
+            cell and carries the hopper too, so 0.5 kg                         \
+            of seeds can't be weighed. Minimum seed load                       \
+            to start a run.               TODO: set */
+#define HOPPER_EMPTY_G                                                         \
+  0.0f /* weight above LOADCELL_CAL_ZERO_V with the                            \
+          hopper empty. 0 when that zero was taken with                        \
+          the empty hopper on (HMI Manual tab: Tare,                           \
+          known weight, Set known).     TODO: measure */
+#define SEEDS_LOW_FRAC                                                         \
+  0.10f /* warning seedsLow: < 10 % of the G_INIT 2 weight */
 #define POUCH_EMPTY_FRAC 0.02f /* warning pouchEmpty: < 2 % */
 
 /* ---- battery (INA226) ------------------------------------------------ */
-#define BATT_MIN_V 12.8f       /* T0: U > 12.8 V                          */
-#define BATT_WH_PER_M 0.03f    /* battLow: energy per m home  TODO: measure */
-#define BATT_RESERVE_WH 2.56f  /* battLow: keep 10 % of 25.6 Wh           */
-#define MAIN_I_MAX_A 7.0f      /* error "main I alert": below the 7.5 A main
-                                  fuse                         TODO: value */
-#define MAIN_I_TIME_MS 500     /* ... for this long                       */
+#define BATT_MIN_V 12.8f      /* T0: U > 12.8 V                          */
+#define BATT_WH_PER_M 0.03f   /* battLow: energy per m home  TODO: measure */
+#define BATT_RESERVE_WH 2.56f /* battLow: keep 10 % of 25.6 Wh           */
+#define MAIN_I_MAX_A                                                           \
+  7.0f                     /* error "main I alert": below the 7.5 A main       \
+                              fuse                         TODO: value */
+#define MAIN_I_TIME_MS 500 /* ... for this long                       */
 
 /* ---- G_SAFE error limits (monitor list) ------------------------------ */
 #define TILT_MAX_RAD 0.349f /* tilt > 20 deg                              */
@@ -109,7 +116,7 @@
 #define BUZZER_PIN 26
 
 /* ---- driving (motor velocity mode, m/s per track) ------------------- */
-#define TRACK_WIDTH_M 0.30f /* TODO: measure, track centre to centre     */
+#define TRACK_WIDTH_M 0.375f /* TODO: measure, track centre to centre     */
 #define CRUISE_MPS                                                             \
   0.12f                     /* 31: forward speed (top speed ~0.16 m/s,         \
                                leaves headroom for the outer track)      */
@@ -131,21 +138,22 @@
 #define AVOID_BACK_M 0.30f       /* 1 1 1: reverse this far (no rear sensor!) */
 #define AVOID_MAX_TRIES 6        /* detours per leg, then skip the point      */
 #define AVOID_MAX_OFFLINE_M 2.0f /* detour this far off the leg line: skip */
-#define LEG_TIMEOUT_BASE_MS 60000 /* leg timeout = this + 3x the cruise time   \
-                                   */
+#define LEG_TIMEOUT_BASE_MS                                                    \
+  60000 /* leg timeout = this + 3x the cruise time                             \
+         */
 
 /* ---- events from interrupts and other tasks ------------------------- */
 /* (bits 0-2 were the spike limit switch / IS events: the charts now read
  * the spike module's debounced levels and current instead) */
-#define EV_GO (1u << 3)            /* HMI "go"                         */
-#define EV_FOUND (1u << 4)         /* HMI "found" (T101)               */
-#define EV_CLEARED (1u << 5)       /* HMI "cleared" (T102)             */
-#define EV_HMI_ABORT (1u << 6)     /* HMI ABORT button -> G_SAFE error */
-#define EV_BATT_LOW (1u << 8)      /* set by G_SAFE                    */
-#define EV_POUCH_EMPTY (1u << 9)   /* set by G_SAFE                    */
-#define EV_SEMI_ACK (1u << 10)     /* HMI semi-auto "acknowledge"      */
-#define EV_SERVO (1u << 11)        /* HMI manual servo open / close    */
-#define EV_ABORT (1u << 20)        /* set by G_SAFE while an error is active */
+#define EV_GO (1u << 3)          /* HMI "go"                         */
+#define EV_FOUND (1u << 4)       /* HMI "found" (T101)               */
+#define EV_CLEARED (1u << 5)     /* HMI "cleared" (T102)             */
+#define EV_HMI_ABORT (1u << 6)   /* HMI ABORT button -> G_SAFE error */
+#define EV_BATT_LOW (1u << 8)    /* set by G_SAFE                    */
+#define EV_POUCH_EMPTY (1u << 9) /* set by G_SAFE                    */
+#define EV_SEMI_ACK (1u << 10)   /* HMI semi-auto "acknowledge"      */
+#define EV_SERVO (1u << 11)      /* HMI manual servo open / close    */
+#define EV_ABORT (1u << 20)      /* set by G_SAFE while an error is active */
 
 static EventGroupHandle_t ev;
 static TaskHandle_t safe_handle;
@@ -215,7 +223,8 @@ static chart_t g_safe = {"G_SAFE", 100, true, 0, false};
 /* SEMI: acknowledged. Steps that haven't started yet start their timers now,
  * so the time spent waiting doesn't count (T41 t_read, gate_t, ...). */
 static void semi_resume(void) {
-  chart_t *const held[] = {&g_main, &g_init, &g_nav, &g_tilt, &g_spike, &g_seed};
+  chart_t *const held[] = {&g_main, &g_init,  &g_nav,
+                           &g_tilt, &g_spike, &g_seed};
   TickType_t now = xTaskGetTickCount();
   for (unsigned i = 0; i < sizeof held / sizeof held[0]; i++)
     if (held[i]->entry)
@@ -227,8 +236,8 @@ static void semi_resume(void) {
 static bool init_done, plantable, seed_fault, last_point;
 static uint32_t seed_count; /* opto: seeds seen during the last gate opening */
 static int n;
-static float soil_t;        /* G_SPIKE 41: T read in the soil (NAN = none) */
-static float pouch_full_g;  /* G_INIT 2: pouch weight = 100 % (0 = not yet) */
+static float soil_t;       /* G_SPIKE 41: T read in the soil (NAN = none) */
+static float pouch_full_g; /* G_INIT 2: pouch weight = 100 % (0 = not yet) */
 static volatile bool spike_stuck; /* stalled on the way up: G_SAFE error */
 
 /* ---- spike module status, refreshed every mission tick ---------------- */
@@ -341,7 +350,8 @@ typedef enum { AV_NONE, AV_WAIT, AV_BACK, AV_TURN, AV_CLEAR } avoid_t;
 static avoid_t av;
 static int av_tries;     /* detours on this leg */
 static bool nav_blocked; /* leg given up: G_MAIN skips the point */
-static bool nav_waypoint; /* this leg goes to a seeding point (S33: lastPoint) */
+static bool
+    nav_waypoint; /* this leg goes to a seeding point (S33: lastPoint) */
 
 /* Target of the current G_NAV run, fusion x/y frame (m), and where the leg
  * started (pure pursuit follows the straight line start -> target). */
@@ -977,8 +987,8 @@ static run_t init_tick(void) {
 /* ======================================================================= */
 /* Manual mode (HMI Manual tab)                                            */
 /* ======================================================================= */
-#define MANUAL_MPS 0.10f        /* drive buttons: track speed, m/s        */
-#define MANUAL_SPIKE_DUTY 0.5f  /* spike buttons                          */
+#define MANUAL_MPS 0.10f         /* drive buttons: track speed, m/s        */
+#define MANUAL_SPIKE_DUTY 0.5f   /* spike buttons                          */
 #define HMI_LINK_TIMEOUT_MS 1000 /* no status request this long = link lost */
 
 /* Set by the HMI (core 0), read here. -1 / 0 / +1. Spike: + = down. */
@@ -989,7 +999,8 @@ static volatile TickType_t hmi_seen;   /* last hmi_mission_status() call */
 
 static bool hmi_link_ok(void) {
   TickType_t t = hmi_seen;
-  return t && (xTaskGetTickCount() - t) * portTICK_PERIOD_MS < HMI_LINK_TIMEOUT_MS;
+  return t &&
+         (xTaskGetTickCount() - t) * portTICK_PERIOD_MS < HMI_LINK_TIMEOUT_MS;
 }
 
 static void manual_clear(void) {
@@ -1209,15 +1220,29 @@ static bool over_for(uint32_t *ms, bool over, uint32_t limit_ms) {
 /* Errors (bit = index into err_text). TODO: servo current (no sensor for it
  * on the board). */
 enum {
-  E_ESTOP, E_HMI_ABORT, E_MAIN_I, E_TILT, E_GPS, E_DRIVE_I, E_SPIKE_I,
-  E_SPIKE_SENSE, E_SPIKE_LS, E_SPIKE_STUCK, E_COUNT
+  E_ESTOP,
+  E_HMI_ABORT,
+  E_MAIN_I,
+  E_TILT,
+  E_GPS,
+  E_DRIVE_I,
+  E_SPIKE_I,
+  E_SPIKE_SENSE,
+  E_SPIKE_LS,
+  E_SPIKE_STUCK,
+  E_COUNT
 };
 static const char *const err_text[E_COUNT] = {
-    "E-stop: motor power off",       "HMI abort (operator)",
-    "main I alert (INA226)",         "tilt > 20 deg",
-    "GPS unfixed",                   "drives' IS > 5 A for time",
-    "spike's IS > 1.6 A for time",   "spike current sense (INA219)",
-    "both spike limit switches",     "spike stalled on the way up",
+    "E-stop: motor power off",
+    "HMI abort (operator)",
+    "main I alert (INA226)",
+    "tilt > 20 deg",
+    "GPS unfixed",
+    "drives' IS > 5 A for time",
+    "spike's IS > 1.6 A for time",
+    "spike current sense (INA219)",
+    "both spike limit switches",
+    "spike stalled on the way up",
 };
 static volatile uint32_t err_shown; /* errors that sent G_SAFE to 101 (HMI) */
 
@@ -1253,9 +1278,9 @@ static uint32_t check_errors(void) {
   if (over_for(&gps_ms, home_set && !fix, GPS_LOST_MS))
     err |= 1u << E_GPS;
   motor_status_t m;
-  bool drive_hi = motor_get_latest(&m) &&
-                  (m.m[MOTOR_PORT].i_motor_filt_a > DRIVE_I_MAX_A ||
-                   m.m[MOTOR_STBD].i_motor_filt_a > DRIVE_I_MAX_A);
+  bool drive_hi =
+      motor_get_latest(&m) && (m.m[MOTOR_PORT].i_motor_filt_a > DRIVE_I_MAX_A ||
+                               m.m[MOTOR_STBD].i_motor_filt_a > DRIVE_I_MAX_A);
   if (over_for(&drive_ms, drive_hi, I_TIME_MS))
     err |= 1u << E_DRIVE_I;
   spike_status_t s;
@@ -1263,8 +1288,8 @@ static uint32_t check_errors(void) {
   if (over_for(&spike_ms, spike_is(&s) > SPIKE_IS_ERR_A, I_TIME_MS))
     err |= 1u << E_SPIKE_I;
   /* INA219 not answering (address strap 0x41?): the spike won't move */
-  bool ina_missing =
-      SPIKE_CURRENT_SENSE && over_for(&ina_ms, !s.sensor_ok, SPIKE_INA_MISSING_MS);
+  bool ina_missing = SPIKE_CURRENT_SENSE &&
+                     over_for(&ina_ms, !s.sensor_ok, SPIKE_INA_MISSING_MS);
   if (ina_missing || (s.faults & (SPIKE_FAULT_SENSE | SPIKE_FAULT_SATURATED)))
     err |= 1u << E_SPIKE_SENSE;
   if (s.faults & SPIKE_FAULT_LIMITS) /* both LS at once: wiring */
@@ -1571,7 +1596,7 @@ void hmi_mission_command(const char *cmd, const char *json, size_t len) {
       man_r = d; /* starboard */
   } else if (strcmp(cmd, "spike") == 0) {
     json_s(json, len, "dir", v, sizeof v);
-    man_spike = !manual                    ? 0
+    man_spike = !manual                  ? 0
                 : strcmp(v, "down") == 0 ? 1 /* + duty = down */
                 : strcmp(v, "up") == 0   ? -1
                                          : 0;
@@ -1628,10 +1653,10 @@ static size_t status_charts(char *buf, size_t cap) {
       "\"lsDown\":%s,\"opto\":%s,\"servoOpen\":%s},"
       "\"mode\":\"%s\",\"semi\":{\"chart\":\"%s\",\"step\":%d,\"wait\":%s}}",
       g_main.step, g_init.step, g_nav.step, g_tilt.step, g_spike.step,
-      g_seed.step, g_safe.step, TF(plantable), TF(seed_fault),
-      TF(last_point), TF(g_tilt.step == 71), TF(init_done),
-      TF(gpio_get(ESTOP_SENSE_PIN)), TF(s.limit_up), TF(s.limit_down),
-      TF(o.blocked), TF(lc.servo_us && open_d < load_d), mode_name[mode], key,
+      g_seed.step, g_safe.step, TF(plantable), TF(seed_fault), TF(last_point),
+      TF(g_tilt.step == 71), TF(init_done), TF(gpio_get(ESTOP_SENSE_PIN)),
+      TF(s.limit_up), TF(s.limit_down), TF(o.blocked),
+      TF(lc.servo_us && open_d < load_d), mode_name[mode], key,
       sc ? sc->step : 0, TF(mode == MODE_SEMI && semi_wait));
   return fmt_done(r, cap);
 }
@@ -1668,11 +1693,10 @@ static size_t status_vals(char *buf, size_t cap) {
       "\"pouchPct\":%.0f,\"tempC\":%.1f,\"driveIS\":%.2f,\"spikeIS\":%.2f,"
       "\"isL\":%.2f,\"isR\":%.2f,\"weight\":%.1f,\"usF\":%d,\"usP\":%d,"
       "\"usS\":%d,\"gpsFix\":%d,\"gpsSats\":%u,\"point\":%d}}",
-      fin(b.bus_v), fin(100.0f * b.soc), used_mah, (double)pouch,
-      fin(s.temp_c), fin(fmaxf(isl, isr)), (double)spike_is(&s), fin(isl),
-      fin(isr), fin(lc.mean_g), us[ULTRASONIC_FRONT], us[ULTRASONIC_P],
-      us[ULTRASONIC_S], fix && g.valid, fix ? (unsigned)g.num_sats : 0u,
-      point_idx);
+      fin(b.bus_v), fin(100.0f * b.soc), used_mah, (double)pouch, fin(s.temp_c),
+      fin(fmaxf(isl, isr)), (double)spike_is(&s), fin(isl), fin(isr),
+      fin(lc.mean_g), us[ULTRASONIC_FRONT], us[ULTRASONIC_P], us[ULTRASONIC_S],
+      fix && g.valid, fix ? (unsigned)g.num_sats : 0u, point_idx);
   return fmt_done(r, cap);
 }
 
@@ -1712,8 +1736,9 @@ static size_t status_warning(char *buf, size_t cap) {
     if (w & wt[i].bit) {
       warn_hmi &= ~wt[i].bit;
       taskEXIT_CRITICAL();
-      int r = snprintf(buf, cap, "{\"warning\":{\"type\":\"%s\",\"msg\":\"%s\"}}",
-                       wt[i].type, wt[i].msg);
+      int r =
+          snprintf(buf, cap, "{\"warning\":{\"type\":\"%s\",\"msg\":\"%s\"}}",
+                   wt[i].type, wt[i].msg);
       return fmt_done(r, cap);
     }
   }
@@ -1755,8 +1780,8 @@ void seedoomba_start(void) {
   xTaskCreateAffinitySet(mission_task, "mission", 2048, NULL, 2, CORE_CONTROL,
                          NULL);
 
-  const char *drivers[] = {"motor", "imu", "ultrasonic", "gps", "fusion",
-                           "battery", "opto", "spike", "loadcell"};
+  const char *drivers[] = {"motor",   "imu",  "ultrasonic", "gps",     "fusion",
+                           "battery", "opto", "spike",      "loadcell"};
   for (unsigned i = 0; i < sizeof drivers / sizeof drivers[0]; i++) {
     TaskHandle_t h = xTaskGetHandle(drivers[i]);
     if (h)
