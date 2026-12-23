@@ -20,8 +20,10 @@
 #define CFG_COMP_OFF    0x0003u
 
 #define LOCK_TIMEOUT    pdMS_TO_TICKS(5)
-/* Another task's read holds the device ~2-4 ms (2 ms wait + polls). */
-#define DEV_LOCK_TIMEOUT pdMS_TO_TICKS(10)
+/* Another task's read holds the device ~2-4 ms (2 ms wait + polls). With
+ * three users (motor AIN1+AIN2, loadcell AIN0, spike AIN3) two reads can be
+ * queued ahead, so wait up to 20 ms. */
+#define DEV_LOCK_TIMEOUT pdMS_TO_TICKS(20)
 #define POLL_TRIES      5
 
 static SemaphoreHandle_t s_dev_lock;

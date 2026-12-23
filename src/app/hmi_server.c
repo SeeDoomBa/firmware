@@ -10,6 +10,7 @@
 #include "dhcpserver.h"
 #include "fusion.h"
 #include "gps.h"
+#include "hmi_log.h"
 #include "hmi_ws.h"
 #include "motor.h"
 
@@ -74,6 +75,15 @@ __attribute__((weak)) void hmi_mission_command(const char *cmd,
   (void)json;
   (void)len;
   printf("hmi: command '%s' not handled yet\n", cmd);
+}
+
+/* Mission status frames; test_hmi has no mission, so nothing by default. */
+__attribute__((weak)) size_t hmi_mission_status(int part, char *buf,
+                                                size_t cap) {
+  (void)part;
+  (void)buf;
+  (void)cap;
+  return 0;
 }
 
 static void on_cmd(const char *json, size_t len, void *ctx) {
@@ -200,8 +210,8 @@ static void hmi_task(void *arg) {
 
   const uint32_t period_ms = 1000u / HMI_IMU_HZ;
   uint32_t next = hmi_now_ms() + period_ms;
-  char json[320];
-  int stas = 0, sta_div = 0;
+  static char json[512]; // = the largest frame hmi_srv_broadcast() sends
+  int stas = 0, sta_div = 0, status_div = 0;
   for (;;) {
     uint32_t now = hmi_now_ms();
     int32_t wait = (int32_t)(next - now);
@@ -216,6 +226,30 @@ static void hmi_task(void *arg) {
         size_t l = hmi_fmt_imu(json, sizeof json, &m);
         if (l)
           hmi_srv_broadcast(&s_srv, json, l);
+      }
+      // Mission status (charts, values, flags, errors, warnings). Only while
+      // a browser is connected: the mission treats the calls as "HMI link
+      // alive" and stops manual driving when they stop.
+      if (++status_div >= HMI_IMU_HZ / HMI_STATUS_HZ) {
+        status_div = 0;
+        if (hmi_srv_ws_count(&s_srv) > 0) {
+          for (int part = 0; part < 8; part++) {
+            size_t l = hmi_mission_status(part, json, sizeof json);
+            if (!l)
+              break;
+            hmi_srv_broadcast(&s_srv, json, l);
+          }
+        }
+      }
+      // printf output for the page's Serial tab. Text leaves the buffer only
+      // once a frame went out; a full browser buffer keeps it for next time.
+      if (hmi_srv_ws_count(&s_srv) > 0) {
+        for (int k = 0; k < HMI_LOG_FRAMES_PER_TICK; k++) {
+          size_t taken, l = hmi_log_frame(json, sizeof json, &taken);
+          if (!l || hmi_srv_broadcast(&s_srv, json, l) == 0)
+            break;
+          hmi_log_commit(taken);
+        }
       }
       // Joined devices, once a second. NEVER inside taskENTER_CRITICAL: this
       // takes a mutex and talks to the Wi-Fi chip (interrupts must be on).
@@ -239,6 +273,7 @@ static void hmi_task(void *arg) {
 }
 
 void hmi_start(UBaseType_t priority) {
+  hmi_log_init(); // printf copies for the page start now (boot messages too)
   BaseType_t ok;
 #if defined(configUSE_CORE_AFFINITY) && configUSE_CORE_AFFINITY &&             \
     (configNUMBER_OF_CORES > 1)
