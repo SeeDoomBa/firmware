@@ -116,7 +116,9 @@
 #define BUZZER_PIN 26
 
 /* ---- driving (motor velocity mode, m/s per track) ------------------- */
-#define TRACK_WIDTH_M 0.375f /* TODO: measure, track centre to centre     */
+#define TRACK_WIDTH_M                                                          \
+  0.375f /* track centre to centre: 450 mm outside,                            \
+            300 mm inside, 75 mm links (measured)     */
 #define CRUISE_MPS                                                             \
   0.12f                     /* 31: forward speed (top speed ~0.16 m/s,         \
                                leaves headroom for the outer track)      */
@@ -126,6 +128,15 @@
 #define TRACK_MAX_MPS 0.15f /* per-track clamp (no-load max 0.161)       */
 #define PP_LOOKAHEAD_M 1.0f /* pure pursuit look-ahead along the leg     */
 #define PP_MAX_CURV 3.0f    /* 1/m: tightest arc (radius 0.33 m)         */
+/* Side-steering rule (waypoint / home legs only): pure pursuit never steers
+ * towards a side sensor that sees something closer than PP_SIDE_KEEPOUT_MM,
+ * and keeps that up until the robot is PP_SIDE_HOLD_M past the last close
+ * reading; while it is that close, it steers away at least PP_SIDE_PUSH_CURV.
+ * Stops the robot cutting back into a post or fence it is passing (the front
+ * corners are blind). Same values as the simulator (pp_sim.py). */
+#define PP_SIDE_KEEPOUT_MM 350
+#define PP_SIDE_HOLD_M 0.30f
+#define PP_SIDE_PUSH_CURV 1.0f /* 1/m */
 
 /* ---- obstacle reaction (ultrasonic, distances from the sensors) ------ */
 #define OBST_FRONT_MM 500        /* front blocked below this                  */
@@ -358,6 +369,9 @@ static bool
 static float tgt_x, tgt_y, tgt_at_m, tgt_near_m;
 static float leg_x, leg_y;
 static TickType_t leg_t0;
+/* side rule: where a side sensor last saw something close (per leg) */
+static bool side_hold_p, side_hold_s;
+static float side_hold_px, side_hold_py, side_hold_sx, side_hold_sy;
 static uint32_t leg_timeout_ms;
 
 static void drive(float port_mps, float stbd_mps) {
@@ -379,6 +393,7 @@ static void nav_start(float x, float y, float at_m, float near_m) {
   av = AV_NONE;
   av_tries = 0;
   nav_blocked = false;
+  side_hold_p = side_hold_s = false;
   nav_waypoint = false; /* G_MAIN 21 sets it after nav_start() */
   go(&g_nav, 30);
   go(&g_tilt, 70);
@@ -394,6 +409,37 @@ static void nav_start_ahead(float dist_m) {
 static float nav_dist(void) { return hypotf(tgt_x - fs.x_m, tgt_y - fs.y_m); }
 static float nav_heading_err(void) {
   return wrap_pi(atan2f(tgt_y - fs.y_m, tgt_x - fs.x_m) - fs.yaw_rad);
+}
+
+static uint32_t dist_p, dist_s; /* side ultrasonics, mm (read_obstacles) */
+
+/* Side-steering rule on the curvature k (+ = left). One side: */
+static bool side_close(uint32_t d_mm, bool *hold, float *hx, float *hy) {
+  bool close = d_mm < PP_SIDE_KEEPOUT_MM;
+  if (close) {
+    *hold = true; /* remember where: hold the rule this far past it */
+    *hx = fs.x_m;
+    *hy = fs.y_m;
+  } else if (*hold && hypotf(fs.x_m - *hx, fs.y_m - *hy) > PP_SIDE_HOLD_M) {
+    *hold = false;
+  }
+  return close;
+}
+
+static float side_rule(float k) {
+  bool s_close = side_close(dist_s, &side_hold_s, &side_hold_sx, &side_hold_sy);
+  bool p_close = side_close(dist_p, &side_hold_p, &side_hold_px, &side_hold_py);
+  if (s_close && p_close)
+    return 0.0f; /* both sides close: straight on */
+  if (s_close)
+    k = fmaxf(k, PP_SIDE_PUSH_CURV); /* starboard close: veer left */
+  else if (side_hold_s && k < 0.0f)
+    k = 0.0f; /* just passed it: no right turn yet */
+  if (p_close)
+    k = fminf(k, -PP_SIDE_PUSH_CURV); /* port close: veer right */
+  else if (side_hold_p && k > 0.0f)
+    k = 0.0f;
+  return k;
 }
 
 /* Pure pursuit along the leg at forward speed v (m/s).
@@ -423,6 +469,8 @@ static void pure_pursuit(float v) {
     k = PP_MAX_CURV;
   if (k < -PP_MAX_CURV)
     k = -PP_MAX_CURV;
+  if (tgt_at_m >= NAV_AT_POINT_M) /* not on the short spike / seed moves */
+    k = side_rule(k);
   float port = v * (1.0f - k * TRACK_WIDTH_M * 0.5f);
   float stbd = v * (1.0f + k * TRACK_WIDTH_M * 0.5f);
   float m = fmaxf(fabsf(port), fabsf(stbd)); /* keep the ratio if clamped */
@@ -447,10 +495,12 @@ static void pure_pursuit(float v) {
  * A missing ultrasonic reading counts as clear (G_SAFE watches sensors). */
 static int av_dir; /* +1 turn left (towards P), -1 right (S) */
 static float av_yaw0, av_x0, av_y0, av_clear_yaw;
+static float av_turned; /* rad turned in av_dir since the turn started */
 static bool av_front_clear_seen;
 static TickType_t av_t0;
 static bool obst_p, obst_f, obst_s;
-static uint32_t dist_p, dist_s; /* mm, UINT32_MAX = nothing seen */
+/* dist_p, dist_s (mm, UINT32_MAX = nothing seen): declared above pure_pursuit
+ */
 
 static void read_obstacles(void) {
   ultrasonic_reading_t u;
@@ -484,7 +534,23 @@ static int avoid_direction(void) {
   return nav_heading_err() >= 0.0f ? +1 : -1;
 }
 
-static float yaw_turned(void) { return fabsf(wrap_pi(fs.yaw_rad - av_yaw0)); }
+/* Start turning away from the front obstacle. */
+static void av_start_turn(void) {
+  av = AV_TURN;
+  av_dir = avoid_direction();
+  av_yaw0 = fs.yaw_rad;
+  av_turned = 0.0f;
+  av_front_clear_seen = false;
+}
+
+/* Angle turned so far, added up tick by tick. The heading difference to the
+ * start can't be used: it wraps at 180 deg and never exceeds pi, so a
+ * "turned 180 deg" test on it almost never fired. */
+static float yaw_turned(void) {
+  av_turned += av_dir * wrap_pi(fs.yaw_rad - av_yaw0);
+  av_yaw0 = fs.yaw_rad;
+  return av_turned;
+}
 
 /* Distance of the robot from the leg line (start -> target). */
 static float leg_offline(void) {
@@ -535,28 +601,21 @@ static bool avoid_tick(void) {
       return true;
     av_x0 = fs.x_m;
     av_y0 = fs.y_m;
-    if (obst_p && obst_s) {
+    if (obst_p && obst_s)
       av = AV_BACK; /* 1 1 1: back up */
-    } else {
-      av = AV_TURN;
-      av_dir = avoid_direction();
-      av_yaw0 = fs.yaw_rad;
-      av_front_clear_seen = false;
-    }
+    else
+      av_start_turn();
     return true;
 
   case AV_BACK:
     drive(-MIN_MPS * 2.0f, -MIN_MPS * 2.0f);
-    if (hypotf(fs.x_m - av_x0, fs.y_m - av_y0) >= AVOID_BACK_M) {
-      av = AV_TURN;
-      av_dir = avoid_direction();
-      av_yaw0 = fs.yaw_rad;
-      av_front_clear_seen = false;
-    }
+    if (hypotf(fs.x_m - av_x0, fs.y_m - av_y0) >= AVOID_BACK_M)
+      av_start_turn();
     return true;
 
-  case AV_TURN:
+  case AV_TURN: {
     drive(-av_dir * TURN_MPS, av_dir * TURN_MPS);
+    float turned = yaw_turned(); /* every tick, so it adds up */
     if (!obst_f && !av_front_clear_seen) {
       av_front_clear_seen = true;
       av_clear_yaw = fs.yaw_rad;
@@ -566,13 +625,13 @@ static bool avoid_tick(void) {
       av = AV_CLEAR;
       av_x0 = fs.x_m;
       av_y0 = fs.y_m;
-      av_yaw0 = fs.yaw_rad;
-    } else if (!av_front_clear_seen && yaw_turned() >= AVOID_MAX_TURN_RAD) {
+    } else if (!av_front_clear_seen && turned >= AVOID_MAX_TURN_RAD) {
       av = AV_BACK; /* boxed in on this side: back up, try again */
       av_x0 = fs.x_m;
       av_y0 = fs.y_m;
     }
     return true;
+  }
 
   case AV_CLEAR:
     if (obst_f) { /* blocked again: start over (counts as a new detour) */
@@ -1132,9 +1191,10 @@ static void main_tick(void) {
        * position); G_NAV 30 waits until it is done (~2 s). */
       fusion_request_calibration();
       float x, y;
-      if (!next_point(&x, &y)) { /* no points left */
+      if (!next_point(&x, &y)) { /* T21b: no point left -> 24, which goes
+                                on to 25 because lastPoint is set */
         last_point = true;
-        go(&g_main, 25);
+        go(&g_main, 24);
         break;
       }
       /* lastPoint is set by G_NAV S33, as in the chart */

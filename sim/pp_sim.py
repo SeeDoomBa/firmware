@@ -353,6 +353,7 @@ class Nav:
         self.av = "TURN"
         self.dir = self.avoid_direction(pose)
         self.yaw0 = pose[2]
+        self.turned = 0.0              # av_turned: added up tick by tick (180 deg fix)
         self.clear_seen = False
 
     # avoid_tick(): True while it drives the motors -> returns (handled, cmd)
@@ -412,13 +413,17 @@ class Nav:
 
         if self.av == "TURN":
             cmd = (-self.dir * P.turn_mps, self.dir * P.turn_mps)
+            # yaw_turned(): the plain heading difference wraps at 180 deg and
+            # never reaches max_turn_rad, so add up the turn every tick
+            self.turned += self.dir * wrap(yaw - self.yaw0)
+            self.yaw0 = yaw
             if not self.obst_f and not self.clear_seen:
                 self.clear_seen = True
                 self.clear_yaw = yaw
             if self.clear_seen and abs(wrap(yaw - self.clear_yaw)) >= P.turn_extra_rad:
                 self.av = "CLEAR"
                 self.cx, self.cy = x, y
-            elif not self.clear_seen and abs(wrap(yaw - self.yaw0)) >= P.max_turn_rad:
+            elif not self.clear_seen and self.turned >= P.max_turn_rad:
                 self.av = "BACK"
                 self.bx, self.by = x, y
                 self.ev(t, pose, "turned 180 deg, still blocked: back up")
